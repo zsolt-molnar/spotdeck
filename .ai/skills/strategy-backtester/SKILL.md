@@ -9,8 +9,12 @@ metadata:
 
 **There is no backtest command yet.** Build on what exists instead of writing a second engine:
 
-- `createRig` in `apps/server/tests/helpers/harness.ts` runs the real strategy, `RiskManager`, `WorkingOrderManager` and paper exchange on fake prices.
+- `createRig` in `apps/server/tests/helpers/harness.ts` runs the real strategy (`threshold_dip`, `bull_momentum`, or `bear_capitulation`), `RiskManager`, `WorkingOrderManager` and paper exchange on fake prices.
 - `price_ticks` holds bid and ask, but only for the last 14 days and only while the engine was running. Export ticks you want to keep.
+- Respect strategy-specific warm-up and knobs when replaying:
+  - `threshold_dip`: warm-up 3 ticks; `lookbackMinutes`, `dipPct`, `reboundConfirmPct`.
+  - `bull_momentum`: warm-up `slowEmaTicks` ticks (`fastEmaTicks < slowEmaTicks`) plus prior `breakoutLookbackMinutes` samples for `rollingHigh` and `breakoutBufferPct`. Seed history before the evaluation window so EMA warm-up is not distorted.
+  - `bear_capitulation`: warm-up 3 ticks; `lookbackMinutes`, `flushDropPct`, `stabilizeTicks`, `reboundConfirmPct`, and mandatory `maxHoldMinutes` (`>= 1`) time-stop.
 
 To judge trades that already happened, use `review-trades`. To write a strategy, use `create-trading-strategy`.
 

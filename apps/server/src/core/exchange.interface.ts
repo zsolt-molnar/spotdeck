@@ -1,5 +1,6 @@
 import type {
   Balance,
+  Candle,
   LimitOrderRequest,
   MarketOrderRequest,
   OrderResult,
@@ -14,6 +15,13 @@ export interface IExchangeProvider {
   getSupportedPairs(): Promise<PairInfo[]>;
   getBalances(): Promise<Balance[]>;
   getTicker(pair: SymbolPair | string): Promise<Ticker>;
+  /** Oldest first. Unusable bars are left out, so the result can be short or empty. */
+  getPublicCandles(
+    pair: SymbolPair,
+    intervalMin: number,
+    sinceMs: number,
+    untilMs: number,
+  ): Promise<Candle[]>;
   placeMarketOrder(order: MarketOrderRequest): Promise<OrderResult>;
   /** Resolves with `status: 'rejected'` when a post-only order would cross the book. */
   placeLimitOrder(order: LimitOrderRequest): Promise<OrderResult>;

@@ -1,32 +1,28 @@
 import {
+  closePositionBodySchema,
   engineControlBodySchema,
-  limitOrderBodySchema,
-  marketOrderBodySchema,
+  marketRegimeQuerySchema,
   ordersQuerySchema,
+  parsePair,
   runtimeConfigBodySchema,
   tickerQuerySchema,
   ticksQuerySchema,
-  tradablePairSchema,
 } from '@spotdeck/shared';
 import type { FastifyInstance } from 'fastify';
 import type { Env } from '../config/env.js';
 import type { SpotDeckDb } from '../db/sqlite.js';
 import type { BotEngine } from '../engine/bot-engine.js';
+import type { MarketRegimeService } from '../engine/market-regime.service.js';
 import { assertUiAuth } from './security.js';
 
-function pairFrom(body: { pair?: string; base?: string; quote?: string }): string {
-  const pair = body.pair ?? (body.base && body.quote ? `${body.base}/${body.quote}` : undefined);
-  if (!pair) {
-    throw Object.assign(new Error('pair or base+quote required'), { statusCode: 400 });
-  }
-  return tradablePairSchema.parse(pair);
-}
+const DEFAULT_REGIME_PAIR = 'BTC/USD';
 
 export function registerRoutes(
   app: FastifyInstance,
   engine: BotEngine,
   db: SpotDeckDb,
   env: Env,
+  marketRegime: MarketRegimeService,
 ): void {
   const started = Date.now();
 
@@ -60,6 +56,12 @@ export function registerRoutes(
     return engine.fetchTicker(pair ?? engine.getState().config.activePair);
   });
 
+  // Outside the engine queue, so a slow candle request cannot delay stop-loss checks.
+  app.get('/api/market-regime', async (req) => {
+    const { pair } = marketRegimeQuerySchema.parse(req.query);
+    return marketRegime.getSnapshot(parsePair(pair ?? DEFAULT_REGIME_PAIR));
+  });
+
   app.get('/api/balances', async () => engine.getBalances());
 
   app.post('/api/balances/paper-reset', async () => engine.resetPaperBalances());
@@ -82,14 +84,9 @@ export function registerRoutes(
     return { config, warnings, state: engine.getState() };
   });
 
-  app.post('/api/orders/market', async (req) => {
-    const body = marketOrderBodySchema.parse(req.body);
-    return engine.placeManualOrder({ ...body, pair: pairFrom(body) });
-  });
-
-  app.post('/api/orders/limit', async (req) => {
-    const body = limitOrderBodySchema.parse(req.body);
-    return engine.placeManualLimitOrder({ ...body, pair: pairFrom(body) });
+  app.post('/api/positions/close', async (req) => {
+    const { pair, confirmLiveTrading } = closePositionBodySchema.parse(req.body);
+    return engine.closePosition(pair, confirmLiveTrading);
   });
 
   app.delete('/api/orders/:id', async (req) => {

@@ -1,4 +1,4 @@
-import type { StrategyParams } from '@spotdeck/shared';
+import type { CommonStrategyParams } from '@spotdeck/shared';
 import { Decimal, d } from '../utils/decimal.js';
 
 /** Fee room for maker exits, which may still fall back to a market order. */
@@ -16,7 +16,7 @@ export interface ExitLevels {
   stop: Decimal | null;
 }
 
-export function roundTripFeeRate(params: StrategyParams): Decimal {
+export function roundTripFeeRate(params: CommonStrategyParams): Decimal {
   return params.executionMode === 'maker_prefer'
     ? d(MAKER_FALLBACK_FEE_RATE)
     : d(params.estimatedTakerFeeBps).mul(2).div(10_000);
@@ -24,7 +24,7 @@ export function roundTripFeeRate(params: StrategyParams): Decimal {
 
 export function exitLevels(
   position: { entryFillPrice: string; baseAmount: string; entryQuoteSpent: string },
-  params: StrategyParams,
+  params: CommonStrategyParams,
 ): ExitLevels {
   const entry = d(position.entryFillPrice);
   const feeRate = roundTripFeeRate(params);

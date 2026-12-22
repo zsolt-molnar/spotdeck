@@ -9,12 +9,19 @@ import { type Env, getRepoRoot } from '../config/env.js';
 import type { SpotDeckDb } from '../db/sqlite.js';
 import type { BotEngine } from '../engine/bot-engine.js';
 import type { EventBus } from '../engine/event-bus.js';
+import type { MarketRegimeService } from '../engine/market-regime.service.js';
 import { logger } from '../utils/logger.js';
 import { registerRoutes } from './routes.js';
 import { isAllowedOrigin } from './security.js';
 import { registerWs } from './ws.handler.js';
 
-export async function buildServer(env: Env, engine: BotEngine, bus: EventBus, db: SpotDeckDb) {
+export async function buildServer(
+  env: Env,
+  engine: BotEngine,
+  bus: EventBus,
+  db: SpotDeckDb,
+  marketRegime: MarketRegimeService,
+) {
   const app = Fastify({
     logger: false,
   });
@@ -39,7 +46,7 @@ export async function buildServer(env: Env, engine: BotEngine, bus: EventBus, db
     });
   });
 
-  registerRoutes(app, engine, db, env);
+  registerRoutes(app, engine, db, env, marketRegime);
   registerWs(app, engine, bus, env);
 
   const webDist = path.join(getRepoRoot(), 'apps/web/dist');
@@ -59,8 +66,14 @@ export async function buildServer(env: Env, engine: BotEngine, bus: EventBus, db
   return app;
 }
 
-export async function startServer(env: Env, engine: BotEngine, bus: EventBus, db: SpotDeckDb) {
-  const app = await buildServer(env, engine, bus, db);
+export async function startServer(
+  env: Env,
+  engine: BotEngine,
+  bus: EventBus,
+  db: SpotDeckDb,
+  marketRegime: MarketRegimeService,
+) {
+  const app = await buildServer(env, engine, bus, db, marketRegime);
   await app.listen({ host: env.HOST, port: env.PORT });
   logger.info({ host: env.HOST, port: env.PORT }, 'SpotDeck HTTP+WS listening');
   return app;

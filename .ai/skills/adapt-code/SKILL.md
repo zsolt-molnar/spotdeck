@@ -14,7 +14,7 @@ For new features use the specific skill instead: `exchange-adapter-scaffolder`, 
 - **Provider:** exchange-specific types and quirks stay in `apps/server/src/providers/<name>/`. The engine sees only `IExchangeProvider`.
 - **Strategy:** `onTick` only proposes a signal. Holdings change only in the order callbacks, after a confirmed fill.
 - **Orders:** every order goes through `RiskManager.check`, then `WorkingOrderManager`. Do not call `place*Order` from anywhere else.
-- **Queue:** ticks, manual orders and cancels run one at a time in `BotEngine.enqueue`. Do not call `enqueue` from inside a queued task; it deadlocks.
+- **Queue:** ticks, position closes and cancels run one at a time in `BotEngine.enqueue`. Do not call `enqueue` from inside a queued task; it deadlocks.
 
 ## Rules
 

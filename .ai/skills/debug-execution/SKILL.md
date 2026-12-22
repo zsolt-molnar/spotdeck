@@ -33,7 +33,7 @@ Search by pair and time as well as id, because most lines do not carry the id.
 | Symptom | Meaning | Look at |
 | --- | --- | --- |
 | Only in `risk_rejections` | `RiskManager` blocked it; it never reached the exchange | `reasons` |
-| In neither table | No signal, or the exchange refused it with an error | `Strategy order skipped` (UI log) or `Request error` (stdout, manual orders) |
+| In neither table | No signal, or the exchange refused it with an error | `Order skipped on` (UI log), or `Request error` (stdout) for a user's **Close** |
 | `pending`, empty `exchange_order_id` | Outcome unknown (`ORDER_OUTCOME_UNKNOWN`) after 408, 5xx or a network error | `submit` in `revolut-x.provider.ts` |
 | `Recovered order after POST failure` | The lost reply was found by `clientOrderId`; this is normal | Fees and fill on the row |
 | `rejected`, "Post-only order would cross the book" | The price moved; no fill and no fee | Limit price against `price_ticks` |

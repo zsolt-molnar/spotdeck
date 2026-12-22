@@ -9,15 +9,17 @@ How automatic trading behaves in paper and live mode.
 The engine loops every `pollIntervalMs` (default 5000). While **running**, each tick:
 
 1. Fetches prices for the watchlist, the chart pair, and every pair with an open position or order. A pair without a fresh price is skipped for that tick.
-2. Refreshes balances and updates resting manual orders.
+2. Refreshes balances.
 3. For each pair, open positions first: settles the working order, checks stops, then asks the strategy for a signal.
 4. Passes any signal through `RiskManager` before an order is sent.
 
-Ticks, manual orders and cancels run one at a time through a single queue.
+Ticks, position closes and cancels run one at a time through a single queue.
 
-The **chart pair** only affects the chart and the manual ticket. Auto-trading follows the **watchlist**. Removing a pair from the watchlist stops new entries, but an open position keeps its exits.
+The **chart pair** only affects the chart and the market condition advice. Auto-trading follows the **watchlist**. Removing a pair from the watchlist stops new entries, but an open position keeps its exits.
 
-While **paused or stopped**, strategy orders are cancelled and manual orders are still tracked. **Open positions have no stop-loss until auto-trading resumes.** The same applies when the strategy is `manual_only` or the server is down.
+While **paused or stopped**, working orders are cancelled. **Open positions have no stop-loss until auto-trading resumes.** The same applies when the server is down.
+
+There is no manual trading. The only user order is **Close**, which sells a whole bot-held position at market in any engine state. A working order on the pair is confirmed closed first, so nothing is sold twice. The pair stays on the watchlist, so a running bot may buy it again.
 
 ## Strategy: `threshold_dip`
 
@@ -56,7 +58,7 @@ A sell that ends unfilled returns to `TRAILING_EXIT` if the trail is still activ
 
 The fee allowance is 0.10% in `maker_prefer` mode, and twice `estimatedTakerFeeBps` in `market_only` mode.
 
-Only `stop_loss` and `time_stop` may decide to sell at a loss. A market order can still fill slightly below the price that triggered it. The time-stop applies only when `maxHoldMinutes` is above 0 and the bid is below the entry price.
+Only `stop_loss`, `time_stop` and the user's own `user_close` may sell at a loss by decision. A market order can still fill slightly below the price that triggered it. The time-stop applies only when `maxHoldMinutes` is above 0 and the bid is below the entry price.
 
 ### Parameters
 
@@ -78,10 +80,10 @@ Timeouts are checked once per tick, so they can run over by up to one poll.
 
 ### Defaults, presets and saved settings
 
-SpotDeck trades USD pairs only. Pairs in other quote currencies are not listed, and the API rejects them in settings and new orders. The default watchlist is `BTC/USD`, `ETH/USD` and `SOL/USD`. A new database is seeded with the defaults. An existing `runtime_settings` row is never rewritten on startup:
+SpotDeck trades USD pairs only. Pairs in other quote currencies are not listed, and the API rejects them in settings. The default watchlist is `BTC/USD`, `ETH/USD` and `SOL/USD`. A new database is seeded with the defaults. An existing `runtime_settings` row is never rewritten on startup:
 
 - Fields missing from the row use the current defaults.
-- Saved pairs that are not quoted in USD are dropped in memory and logged. Any position already open on such a pair keeps its exits.
+- A saved `manual_only` strategy loads as `threshold_dip`.
 - Values outside newer limits are moved to the nearest allowed value in memory and logged. The row changes only when settings are applied.
 
 The UI offers one preset per market condition, defined in `packages/shared/src/presets.ts`:
@@ -93,13 +95,12 @@ The UI offers one preset per market condition, defined in `packages/shared/src/p
 | **Balanced 24h+** | Mixed markets, unattended runs | `2.0` | `1.15` | `0.25` | `2.5` | `0.25` |
 | **Bull Pullback** | Uptrends | `1.4` | `1.35` | `0.35` | `2.2` | `0.25` |
 | **High-Vol Flush** | Sharp sell-offs | `3.8` | `2.2` | `0.45` | `4.5` | `0.35` |
-| **Manual Only** | No automatic trading | n/a | n/a | n/a | n/a | n/a |
 
-A preset fills the form only; press **Apply** to use it. Automatic presets also set the default watchlist, `maker_prefer`, the taker fee, lookback, rebound, timeouts and cooldown. Order size, daily loss limit, open positions, max hold and poll interval stay as they are. **Manual Only** changes nothing but the strategy, and leaves open positions without a stop-loss.
+A preset fills the form only; press **Apply** to use it. Presets also set the default watchlist, `maker_prefer`, the taker fee, lookback, rebound, timeouts and cooldown. Order size, daily loss limit, open positions, max hold and poll interval stay as they are.
 
 **Balanced 24h+** is close to the server defaults but uses a take profit of `1.15` instead of `1.1`.
 
-Tests require `takeProfitPct − trailDropPct` in every automatic preset to exceed two taker fees plus `maxSpreadPct`, and to be at least 0.38%. This covers a planned profit exit that falls back to market. It does not cover stop-losses, time-stops or fast moves between polls. The form shows the same margin without the spread.
+Tests require `takeProfitPct − trailDropPct` in every preset to exceed two taker fees plus `maxSpreadPct`, and to be at least 0.38%. This covers a planned profit exit that falls back to market. It does not cover stop-losses, time-stops or fast moves between polls. The form shows the same margin without the spread.
 
 ## Order execution
 
@@ -108,29 +109,28 @@ Tests require `takeProfitPct − trailDropPct` in every automatic preset to exce
 - **Exits:** an unfilled exit is repriced up to 3 times, then sold at market. It goes to market immediately at the breakeven floor.
 - **Cancel before replace:** a cancelled order is read back before a replacement is sent, because it may have filled first.
 - **Unknown outcome:** if the exchange's reply is lost, the order is looked up by `clientOrderId`. It is never blindly resent.
-- **Restart:** positions and unfinished orders are saved in SQLite. On startup they are restored and leftover strategy orders are cancelled.
+- **Restart:** positions and unfinished orders are saved in SQLite. On startup they are restored and leftover orders are cancelled.
 
 ## Risk gates
 
-Every manual and strategy order passes `RiskManager`. A rejected order is reported as `RISK_REJECTED`.
+Every order, including **Close**, passes `RiskManager`. A rejected order is reported as `RISK_REJECTED`.
 
 | Gate | Default | Applies to |
 | --- | --- | --- |
-| Max spread (up to 5%) | `0.25%` | All orders except market exits by the strategy |
-| Max order size | `100` quote | All orders except strategy exits |
-| Balance | n/a | All orders; strategy exits shrink to the available balance |
+| Max spread (up to 5%) | `0.25%` | All orders except market exits |
+| Max order size | `100` quote | Buys |
+| Balance | n/a | All orders; exits shrink to the available balance |
 | Exchange minimum and step size | n/a | All orders |
 | Cooldown | `60s` | Buys, per pair, counted from the last buy |
 | Daily loss limit | `50` | Buys, per quote currency; `0` turns it off |
-| Max open positions | `3` | Strategy buys |
-| One position per base asset | on | Strategy buys; has no effect while only USD pairs are traded |
-| Duplicate sell lock | 3s | Sells, per pair and source |
+| Max open positions | `3` | Buys |
+| Duplicate sell lock | 3s | Sells, per pair |
 
 The daily loss counts realized strategy results since local midnight on the server.
 
 ## Paper and live mode
 
-`DRY_RUN` in `.env` selects the mode, and changing it needs a server restart. The UI shows the mode but cannot change it. In live mode, starting the engine and placing a manual order each require `confirmLiveTrading: true`, which the UI sends after a confirmation dialog.
+`DRY_RUN` in `.env` selects the mode, and changing it needs a server restart. The UI shows the mode but cannot change it. In live mode, starting the engine and closing a position each require `confirmLiveTrading: true`, which the UI sends after a confirmation dialog.
 
 The paper wallet uses live prices:
 

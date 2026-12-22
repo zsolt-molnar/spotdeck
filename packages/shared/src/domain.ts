@@ -1,7 +1,10 @@
+import type { PresetKey } from './presets.js';
+
 export type OrderSide = 'buy' | 'sell';
 export type AmountType = 'base' | 'quote';
 export type OrderType = 'market' | 'limit';
 export type ExecutionMode = 'maker_prefer' | 'market_only';
+/** `manual_ui` only appears on orders saved before manual trading was removed. */
 export type TriggerSource = 'manual_ui' | 'strategy';
 export type TradingMode = 'dry_run' | 'live';
 export type OrderStatus =
@@ -12,9 +15,16 @@ export type OrderStatus =
   | 'cancelled'
   | 'rejected';
 export type EngineState = 'stopped' | 'running' | 'paused';
-export type StrategyId = 'manual_only' | 'threshold_dip';
+export type StrategyName = 'threshold_dip' | 'bull_momentum' | 'bear_capitulation';
 export type SignalUrgency = 'maker_preferred' | 'immediate_market';
-export type SignalReason = 'dip_rebound_buy' | 'trailing_take_profit' | 'stop_loss' | 'time_stop';
+export type SignalReason =
+  | 'dip_rebound_buy'
+  | 'momentum_breakout_buy'
+  | 'capitulation_bounce_buy'
+  | 'trailing_take_profit'
+  | 'stop_loss'
+  | 'time_stop'
+  | 'user_close';
 export type StrategyPhase =
   | 'WATCHING'
   | 'ARMED_DIP'
@@ -35,7 +45,7 @@ export interface MarketOrderRequest {
   side: OrderSide;
   amountType: AmountType;
   amount: string;
-  triggerSource: TriggerSource;
+  triggerSource: 'strategy';
 }
 
 export interface LimitOrderRequest extends MarketOrderRequest {
@@ -46,7 +56,6 @@ export interface LimitOrderRequest extends MarketOrderRequest {
 
 /** An order intent from a strategy. The engine picks limit or market from `urgency`. */
 export interface StrategySignal extends MarketOrderRequest {
-  triggerSource: 'strategy';
   urgency: SignalUrgency;
   reason: SignalReason;
 }
@@ -98,6 +107,41 @@ export interface Ticker {
 
 export type TickerSnapshot = Ticker;
 
+/** One price bar. Prices are decimal strings. */
+export interface Candle {
+  /** Bar open time in epoch milliseconds. */
+  start: number;
+  open: string;
+  high: string;
+  low: string;
+  close: string;
+}
+
+export type MarketRegime = 'bullish' | 'choppy' | 'bearish_flush' | 'low_vol';
+
+/** Signed percentages as decimal strings. */
+export interface MarketRegimeMetrics {
+  change24hPct: string;
+  /** 24h high above the 24h low. */
+  range24hPct: string;
+  /** Distance below the 24h high, never negative. */
+  drawdownFrom24hHighPct: string;
+  ema20VsEma50Pct: string;
+  slope6hPct: string;
+}
+
+/** Advice only: nothing in the engine acts on it. */
+export interface MarketRegimeSnapshot {
+  pair: SymbolPair;
+  regime: MarketRegime;
+  recommendedStrategy: StrategyName;
+  recommendedPreset: PresetKey;
+  metrics: MarketRegimeMetrics;
+  summary: string;
+  fetchedAt: string;
+  candleCount: number;
+}
+
 export interface PairInfo {
   pair: string;
   base: string;
@@ -113,11 +157,8 @@ export interface PairInfo {
   priceTick?: string;
 }
 
-export interface StrategyParams {
+export interface CommonStrategyParams {
   executionMode: ExecutionMode;
-  lookbackMinutes: number;
-  dipPct: string;
-  reboundConfirmPct: string;
   takeProfitPct: string;
   trailDropPct: string;
   stopLossPct: string;
@@ -127,11 +168,37 @@ export interface StrategyParams {
   makerExitTimeoutSec: number;
 }
 
+export interface ThresholdDipParams extends CommonStrategyParams {
+  lookbackMinutes: number;
+  dipPct: string;
+  reboundConfirmPct: string;
+}
+
+export interface BullMomentumParams extends CommonStrategyParams {
+  fastEmaTicks: number;
+  slowEmaTicks: number;
+  breakoutLookbackMinutes: number;
+  breakoutBufferPct: string;
+}
+
+export interface BearCapitulationParams extends CommonStrategyParams {
+  lookbackMinutes: number;
+  flushDropPct: string;
+  stabilizeTicks: number;
+  reboundConfirmPct: string;
+}
+
+export type StrategyParams = ThresholdDipParams | BullMomentumParams | BearCapitulationParams;
+
 export interface StrategyPairStateSnapshot {
   phase: StrategyPhase;
   windowPeak?: string;
   localTrough?: string;
   trailingPeak?: string;
+  fastEma?: string;
+  slowEma?: string;
+  rollingHigh?: string;
+  stabilizeCount?: number;
   entryFillPrice?: string;
   positionBaseSize?: string;
   targetExitPrice?: string;
@@ -149,8 +216,8 @@ export interface StrategyStatus {
 export interface RuntimeConfig {
   /** Mirrors the server's DRY_RUN setting; it cannot be changed at runtime. */
   dryRun: boolean;
-  strategyId: StrategyId;
-  /** Chart / manual-trade focus pair (display). */
+  strategyId: StrategyName;
+  /** Pair shown in the chart. It does not affect trading. */
   activePair: string;
   /** Pairs the strategy evaluates every tick (auto-trade universe). */
   watchPairs: string[];
@@ -162,7 +229,6 @@ export interface RuntimeConfig {
   maxOpenPositions: number;
   /** Per quote currency; `0` disables the breaker. */
   maxDailyLossQuote: string;
-  preventDuplicateBaseAsset: boolean;
   strategyParams: StrategyParams;
 }
 

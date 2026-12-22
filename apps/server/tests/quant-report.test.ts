@@ -223,13 +223,13 @@ describe('quant report', () => {
       order(`${id}-sell`, 5, { side: 'sell', realizedPnlQuote: '1', ...patch });
     };
     roundTrip('usd', {});
-    roundTrip('eur', { pair: 'SOL/EUR', feeCurrency: 'EUR' });
+    roundTrip('usdc', { pair: 'SOL/USDC', feeCurrency: 'USDC' });
     roundTrip('live', { mode: 'live' });
 
     const groups = (options?: Partial<QuantReportOptions>) =>
       report(options).results.map((g) => `${g.mode} ${g.quote} ${g.performance.netPnlQuote}`);
-    expect(groups().sort()).toEqual(['dry_run EUR 1', 'dry_run USD 1', 'live USD 1']);
-    expect(groups({ mode: 'paper', pair: 'SOL/EUR' })).toEqual(['dry_run EUR 1']);
+    expect(groups().sort()).toEqual(['dry_run USD 1', 'dry_run USDC 1', 'live USD 1']);
+    expect(groups({ mode: 'paper', pair: 'SOL/USDC' })).toEqual(['dry_run USDC 1']);
     expect(groups({ mode: 'live' })).toEqual(['live USD 1']);
   });
 

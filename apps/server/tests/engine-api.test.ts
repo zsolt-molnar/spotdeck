@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { marketRegimeSnapshotSchema } from '@spotdeck/shared';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
@@ -9,8 +10,9 @@ import { loadEnv } from '../src/config/env.js';
 import { openDb } from '../src/db/sqlite.js';
 import { BotEngine } from '../src/engine/bot-engine.js';
 import { EventBus } from '../src/engine/event-bus.js';
+import { MarketRegimeService } from '../src/engine/market-regime.service.js';
 import { PaperExchangeProvider } from '../src/providers/paper/paper.provider.js';
-import { ThresholdDipStrategy } from '../src/strategies/threshold-dip.strategy.js';
+import { createStrategyRegistry } from '../src/strategies/index.js';
 import { FakeFeed } from './helpers/harness.js';
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -34,15 +36,15 @@ async function setup(
   // A stale saved mode must never win over the environment.
   db.setRuntimeSettings({ dryRun: !dryRun });
   const feed = new FakeFeed();
-  for (const pair of ['BTC/USD', 'BTC/EUR', 'ETH/USD', 'ETH/EUR', 'SOL/USD']) {
+  for (const pair of ['BTC/USD', 'BTC/USDC', 'ETH/USD', 'SOL/USD']) {
     feed.set(pair, '1000', '1001');
   }
   const bus = new EventBus();
   const paper = new PaperExchangeProvider(feed, { store: db });
-  const strategies = new Map([['threshold_dip', new ThresholdDipStrategy()]]);
+  const strategies = createStrategyRegistry();
   const engine = new BotEngine(paper, strategies, bus, db, env);
   await engine.initialize();
-  const app = await buildServer(env, engine, bus, db);
+  const app = await buildServer(env, engine, bus, db, new MarketRegimeService(paper));
   cleanups.push(async () => {
     await app.close();
     await engine.shutdown();
@@ -50,16 +52,8 @@ async function setup(
   });
   const post = (url: string, payload: object, headers?: Record<string, string>) =>
     app.inject({ method: 'POST', url, payload, headers });
-  return { app, engine, db, bus, post };
+  return { app, engine, db, bus, feed, post };
 }
-
-const buyLimit = {
-  pair: 'ETH/USD',
-  side: 'buy',
-  amountType: 'quote',
-  amount: '50',
-  limitPrice: '990',
-};
 
 describe('engine API', () => {
   it('always reports the mode from DRY_RUN and refuses to switch it', async () => {
@@ -73,26 +67,30 @@ describe('engine API', () => {
     }
   });
 
-  it('requires confirmation to start or trade in live mode', async () => {
+  it('requires confirmation to start or close a position in live mode', async () => {
     const { engine, post } = await setup(false);
     expect((await post('/api/engine/control', { action: 'start' })).statusCode).toBe(403);
-    expect((await post('/api/orders/market', buyLimit)).statusCode).toBe(403);
+    expect((await post('/api/positions/close', { pair: 'ETH/USD' })).statusCode).toBe(403);
     expect(engine.getState().engine).toBe('stopped');
   });
 
-  it('places and cancels a manual limit order while stopped', async () => {
-    const { app, post } = await setup();
-    const placed = (await post('/api/orders/limit', buyLimit)).json();
-    expect(placed).toMatchObject({ status: 'open', orderType: 'limit' });
-    const url = `/api/orders/${placed.exchangeOrderId}`;
-    const cancelled = await app.inject({ method: 'DELETE', url });
-    expect(cancelled.json()).toMatchObject({ status: 'cancelled' });
-    expect((await app.inject({ method: 'DELETE', url })).statusCode).toBe(404);
-    const refused = await post('/api/orders/limit', { ...buyLimit, amount: '500' });
-    expect(refused.statusCode).toBe(422);
-    expect(refused.json().error).toContain('maxOrderQuoteSize');
-    const orders = (await app.inject({ method: 'GET', url: '/api/orders' })).json();
-    expect(orders).toHaveLength(1);
+  it('has no endpoint or strategy for manual trading', async () => {
+    const { app, db, post } = await setup();
+    const order = { pair: 'ETH/USD', side: 'buy', amountType: 'quote', amount: '50' };
+    expect((await post('/api/orders/market', order)).statusCode).toBe(404);
+    expect((await post('/api/orders/limit', { ...order, limitPrice: '990' })).statusCode).toBe(404);
+    expect((await post('/api/config', { strategyId: 'manual_only' })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'DELETE', url: '/api/orders/x' })).statusCode).toBe(404);
+    expect(db.listOrders()).toEqual([]);
+  });
+
+  it('validates close requests and reports a missing position', async () => {
+    const { post } = await setup();
+    expect((await post('/api/positions/close', {})).statusCode).toBe(400);
+    expect((await post('/api/positions/close', { pair: 'nope' })).statusCode).toBe(400);
+    const missing = await post('/api/positions/close', { pair: 'ETH/USD' });
+    expect(missing.statusCode).toBe(404);
+    expect(missing.json().error).toContain('No open position');
   });
 
   it('returns 400 with the field name for invalid parameters', async () => {
@@ -104,6 +102,14 @@ describe('engine API', () => {
       ['makerEntryTimeoutSec', { strategyParams: { makerEntryTimeoutSec: 9 } }],
       ['makerExitTimeoutSec', { strategyParams: { makerExitTimeoutSec: 9 } }],
       ['maxSpreadPct', { maxSpreadPct: '5.1' }],
+      [
+        'fastEmaTicks',
+        { strategyId: 'bull_momentum', strategyParams: { fastEmaTicks: 30, slowEmaTicks: 20 } },
+      ],
+      [
+        'maxHoldMinutes',
+        { strategyId: 'bear_capitulation', strategyParams: { maxHoldMinutes: 0 } },
+      ],
     ] as const) {
       const refused = await post('/api/config', payload);
       expect(refused.statusCode).toBe(400);
@@ -116,10 +122,9 @@ describe('engine API', () => {
     const { pairs } = (await app.inject({ method: 'GET', url: '/api/pairs' })).json();
     expect(pairs.map((p: { pair: string }) => p.pair)).toEqual(['BTC/USD', 'ETH/USD', 'SOL/USD']);
     for (const [url, payload] of [
-      ['/api/config', { watchPairs: ['BTC/USD', 'BTC/EUR'] }],
-      ['/api/config', { activePair: 'ETH/EUR' }],
-      ['/api/orders/limit', { ...buyLimit, pair: 'ETH/EUR' }],
-      ['/api/orders/limit', { ...buyLimit, pair: undefined, base: 'ETH', quote: 'EUR' }],
+      ['/api/config', { watchPairs: ['BTC/USD', 'BTC/USDC'] }],
+      ['/api/config', { activePair: 'BTC/USDC' }],
+      ['/api/positions/close', { pair: 'BTC/USDC' }],
     ] as const) {
       expect((await post(url, payload)).statusCode).toBe(400);
     }
@@ -215,6 +220,44 @@ describe('engine API', () => {
       400,
     );
     expect((await app.inject({ method: 'GET', url: '/api/ticks?limit=-1' })).statusCode).toBe(400);
+  });
+
+  it('serves /api/market-regime as advice that leaves the config alone', async () => {
+    const { app, engine, feed } = await setup();
+    const before = structuredClone(engine.getState().config);
+    const bars = Array.from({ length: 60 }, (_, i) => ({
+      start: Date.now() - (60 - i) * 15 * 60 * 1000,
+      open: '100',
+      high: '100',
+      low: '100',
+      close: '100',
+    }));
+    feed.candles.set('BTC/USD', bars);
+    const get = (query = '') => app.inject({ method: 'GET', url: `/api/market-regime${query}` });
+
+    const res = await get();
+    expect(res.statusCode).toBe(200);
+    expect(marketRegimeSnapshotSchema.parse(res.json())).toMatchObject({
+      pair: { base: 'BTC', quote: 'USD' },
+      regime: 'low_vol',
+      candleCount: 60,
+    });
+    expect((await get('?pair=BTC-USD')).statusCode).toBe(200);
+    expect((await get('?pair=../../etc')).statusCode).toBe(400);
+    expect((await get('?pair=BTC/USDC')).statusCode).toBe(400);
+
+    const missing = await get('?pair=ETH/USD');
+    expect(missing.statusCode).toBe(503);
+    expect(missing.json().error).toContain('Not enough candle history');
+    expect(engine.getState().config).toEqual(before);
+  });
+
+  it('requires UI_AUTH_TOKEN on /api/market-regime', async () => {
+    const { app } = await setup(true, { UI_AUTH_TOKEN: 'super-secret-token-value' });
+    const url = '/api/market-regime';
+    expect((await app.inject({ method: 'GET', url })).statusCode).toBe(401);
+    const headers = { 'x-ui-token': 'super-secret-token-value' };
+    expect((await app.inject({ method: 'GET', url, headers })).statusCode).toBe(503);
   });
 
   it('returns the latest N ticks in strictly ascending timestamp order and prunes expired rows', async () => {

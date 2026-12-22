@@ -32,7 +32,7 @@ To review trades or tune the strategy, use `/review-trades` or the `trading-quan
 ## Five Golden Invariants
 
 1. **Never use JS `number` math for money/crypto** — always `Decimal` (`decimal.js`) and strings at API boundaries.
-2. **Default `DRY_RUN=true`** — live mode is set only by `.env` plus a restart, needs valid keys, and requires `confirmLiveTrading: true` on engine start and manual orders.
+2. **Default `DRY_RUN=true`** — live mode is set only by `.env` plus a restart, needs valid keys, and requires `confirmLiveTrading: true` on engine start and position closes.
 3. **Never import provider-specific types outside `apps/server/src/providers/<name>/`.**
 4. **Never expose API keys, PEM contents, or secret paths** in logs, REST responses, or WebSocket events.
 5. **Always generate a UUID v4 `clientOrderId`** before order submission for idempotency.

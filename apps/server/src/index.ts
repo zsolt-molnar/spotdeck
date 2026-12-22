@@ -1,12 +1,11 @@
 import { startServer } from './api/server.js';
 import { loadEnv } from './config/env.js';
-import type { IStrategy } from './core/strategy.interface.js';
 import { openDb } from './db/sqlite.js';
 import { BotEngine } from './engine/bot-engine.js';
 import { EventBus } from './engine/event-bus.js';
+import { MarketRegimeService } from './engine/market-regime.service.js';
 import { createExchangeProvider } from './providers/provider.factory.js';
-import { ManualOnlyStrategy } from './strategies/manual-only.strategy.js';
-import { ThresholdDipStrategy } from './strategies/threshold-dip.strategy.js';
+import { createStrategyRegistry } from './strategies/index.js';
 import { logger } from './utils/logger.js';
 
 async function main(): Promise<void> {
@@ -14,15 +13,11 @@ async function main(): Promise<void> {
   const db = openDb(env.SPOTDECK_DB_PATH);
   const bus = new EventBus();
   const provider = createExchangeProvider(env, db);
-
-  const strategies = new Map<string, IStrategy>([
-    ['manual_only', new ManualOnlyStrategy()],
-    ['threshold_dip', new ThresholdDipStrategy()],
-  ]);
+  const strategies = createStrategyRegistry();
 
   const engine = new BotEngine(provider, strategies, bus, db, env);
   await engine.initialize();
-  const app = await startServer(env, engine, bus, db);
+  const app = await startServer(env, engine, bus, db, new MarketRegimeService(provider));
 
   let shuttingDown = false;
   const shutdown = async () => {

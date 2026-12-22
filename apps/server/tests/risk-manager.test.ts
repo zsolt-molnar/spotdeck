@@ -6,7 +6,6 @@ import { config, pairInfo, ticker } from './helpers/harness.js';
 const btc = ticker('BTC/USD', '100', '100.2');
 const balances: Balance[] = [
   { currency: 'USD', available: '10000', total: '10000' },
-  { currency: 'EUR', available: '10000', total: '10000' },
   { currency: 'BTC', available: '0.25', total: '0.25' },
   { currency: 'ETH', available: '2', total: '2' },
 ];
@@ -19,13 +18,12 @@ function order(partial: Partial<MarketOrderRequest> = {}): MarketOrderRequest {
     side: 'buy',
     amountType: 'quote',
     amount: '50',
-    triggerSource: 'manual_ui',
+    triggerSource: 'strategy',
     ...partial,
   };
 }
 
-const strategySell = (amount: string) =>
-  order({ side: 'sell', amountType: 'base', amount, triggerSource: 'strategy' });
+const strategySell = (amount: string) => order({ side: 'sell', amountType: 'base', amount });
 
 describe('RiskManager', () => {
   it('approves a valid buy within limits', () => {
@@ -54,7 +52,7 @@ describe('RiskManager', () => {
 
   it('scopes the entry cooldown to one pair and never applies it to sells', () => {
     const rm = new RiskManager(config({ cooldownSeconds: 60 }));
-    rm.recordOrder('BTC/USD', 'buy', 'strategy', 1_000_000);
+    rm.recordOrder('BTC/USD', 'buy', 1_000_000);
     const now = 1_001_000;
     expect(rm.check(order(), btc, balances, {}, now).reasons.join()).toContain('Cooldown');
     const eth = order({ pair: { base: 'ETH', quote: 'USD' } });
@@ -64,38 +62,34 @@ describe('RiskManager', () => {
 
   it('locks a duplicate sell for 3s unless the first one is confirmed closed', () => {
     const rm = new RiskManager(config());
-    rm.recordOrder('BTC/USD', 'sell', 'strategy', 1_000_000);
+    rm.recordOrder('BTC/USD', 'sell', 1_000_000);
     const check = (now: number) => rm.check(strategySell('0.1'), btc, balances, { exit }, now);
     expect(check(1_002_000).approved).toBe(false);
     expect(check(1_003_000).approved).toBe(true);
-    rm.releaseSellLock('BTC/USD', 'strategy');
+    rm.releaseSellLock('BTC/USD');
     expect(check(1_002_000).approved).toBe(true);
   });
 
-  it('blocks a second position on the same base asset, unless disabled', () => {
-    const request = order({ pair: { base: 'ETH', quote: 'EUR' }, triggerSource: 'strategy' });
-    const price = ticker('ETH/EUR', '100', '100.2');
-    const ctx = { exposedPairs: ['ETH/USD'] };
-    expect(new RiskManager(config()).check(request, price, balances, ctx).approved).toBe(false);
-    const relaxed = new RiskManager(config({ preventDuplicateBaseAsset: false }));
-    expect(relaxed.check(request, price, balances, ctx).approved).toBe(true);
+  it('blocks a second buy on a pair that is already held', () => {
+    const result = new RiskManager(config()).check(order(), btc, balances, {
+      exposedPairs: ['BTC/USD'],
+    });
+    expect(result.reasons.join()).toContain('Already exposed to BTC/USD');
   });
 
   it('blocks entries at the position limit', () => {
     const rm = new RiskManager(config({ maxOpenPositions: 1 }));
-    const result = rm.check(order({ triggerSource: 'strategy' }), btc, balances, {
+    const result = rm.check(order(), btc, balances, {
       exposedPairs: ['SOL/USD'],
     });
     expect(result.reasons.join()).toContain('Max open positions');
   });
 
-  it('stops buys, but not exits, after the daily loss in that quote currency', () => {
+  it('stops buys, but not exits, after the daily loss limit', () => {
     const rm = new RiskManager(config({ maxDailyLossQuote: '50' }));
-    const ctx = { realizedTodayByQuote: { USD: '-50', EUR: '0' } };
+    const ctx = { realizedTodayByQuote: { USD: '-50' } };
     expect(rm.check(order(), btc, balances, ctx).reasons.join()).toContain('Daily loss');
     expect(rm.check(strategySell('0.1'), btc, balances, { ...ctx, exit }).approved).toBe(true);
-    const eur = order({ pair: { base: 'BTC', quote: 'EUR' } });
-    expect(rm.check(eur, ticker('BTC/EUR', '100', '100.2'), balances, ctx).approved).toBe(true);
   });
 
   it('lets a profitable exit exceed maxOrderQuoteSize', () => {

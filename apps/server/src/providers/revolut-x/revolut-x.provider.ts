@@ -1,5 +1,6 @@
 import type {
   Balance,
+  Candle,
   LimitOrderRequest,
   MarketOrderRequest,
   OrderResult,
@@ -14,7 +15,12 @@ import type { IExchangeProvider } from '../../core/exchange.interface.js';
 import { Decimal, ceilToStep, d, dStr, floorToStep } from '../../utils/decimal.js';
 import { logger } from '../../utils/logger.js';
 import { assertKeyModeForLive, loadPrivateKeyPem } from './revolut-x.auth.js';
-import { RevolutXClient, type RevolutXClientOptions, parseOrderBook } from './revolut-x.client.js';
+import {
+  RevolutXClient,
+  type RevolutXClientOptions,
+  fetchPublicCandles,
+  parseOrderBook,
+} from './revolut-x.client.js';
 import type {
   RevolutXOrderBody,
   RevolutXOrderBookRaw,
@@ -128,6 +134,23 @@ export class RevolutXProvider implements IExchangeProvider {
       Math.max(decimals, this.priceDecimals.get(ticker.pair) ?? 0),
     );
     return ticker;
+  }
+
+  async getPublicCandles(
+    pair: SymbolPair,
+    intervalMin: number,
+    sinceMs: number,
+    untilMs: number,
+  ): Promise<Candle[]> {
+    if (this.client) {
+      return this.client.getPublicCandles(pair, intervalMin, sinceMs, untilMs);
+    }
+    const options = {
+      baseUrl: this.env.REVX_BASE_URL,
+      fetchImpl: this.fetchImpl,
+      ...this.clientOptions,
+    };
+    return fetchPublicCandles(options, pair, intervalMin, sinceMs, untilMs);
   }
 
   private priceTick(pair: string): string | undefined {

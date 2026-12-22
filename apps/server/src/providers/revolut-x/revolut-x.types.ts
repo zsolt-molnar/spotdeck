@@ -42,6 +42,11 @@ export interface RevolutXOrderBookRaw {
   };
 }
 
+/** Reply to the public candles endpoint. Rows stay `unknown` until they are validated. */
+export interface RevolutXCandlesRaw {
+  data?: unknown;
+}
+
 type RevolutXOrderSize = { quote_size: string } | { base_size: string };
 
 export interface RevolutXOrderBody {

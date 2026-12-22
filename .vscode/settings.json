@@ -1,16 +1,57 @@
 {
-  "editor.defaultFormatter": "biomejs.biome",
+  "git.defaultBranchName": "main",
+
+  // Font and theme (WebStorm-like)
+  "editor.fontFamily": "JetBrains Mono, Menlo, monospace",
+  "editor.fontSize": 14,
+  "terminal.integrated.fontSize": 14,
+  "terminal.integrated.fontFamily": "JetBrains Mono, Menlo, monospace",
+  "workbench.colorTheme": "Atom One Dark",
+  "workbench.iconTheme": "material-icon-theme",
+  "workbench.colorCustomizations": {
+    "diffEditor.insertedLineBackground": "#29443666",
+    "diffEditor.insertedTextBackground": "#29443644",
+    "editorGutter.addedBackground": "#294436",
+    "minimapGutter.addedBackground": "#294436",
+    "[Atom One Dark]": {
+      "diffEditor.insertedLineBackground": "#29443666",
+      "diffEditor.insertedTextBackground": "#29443644",
+      "editorGutter.addedBackground": "#294436",
+      "minimapGutter.addedBackground": "#294436"
+    }
+  },
+
+  // Indentation (matches .editorconfig and biome.json)
+  "editor.tabSize": 2,
+  "editor.insertSpaces": true,
+  "editor.detectIndentation": true,
+  "editor.lineNumbers": "on",
+  "editor.minimap.enabled": false,
+  "editor.renderWhitespace": "selection",
+  "editor.renderControlCharacters": true,
   "editor.formatOnSave": true,
+  "editor.formatOnPaste": true,
+  "editor.tabCompletion": "on",
+  "editor.suggestSelection": "first",
+  "editor.quickSuggestions": {
+    "other": true,
+    "comments": false,
+    "strings": true
+  },
+
+  // Biome as formatter and linter
+  "editor.defaultFormatter": "biomejs.biome",
   "editor.codeActionsOnSave": {
+    "source.fixAll.biome": "explicit",
     "source.organizeImports.biome": "explicit"
+  },
+  "[javascript]": {
+    "editor.defaultFormatter": "biomejs.biome"
   },
   "[typescript]": {
     "editor.defaultFormatter": "biomejs.biome"
   },
   "[typescriptreact]": {
-    "editor.defaultFormatter": "biomejs.biome"
-  },
-  "[javascript]": {
     "editor.defaultFormatter": "biomejs.biome"
   },
   "[json]": {
@@ -21,5 +62,144 @@
   },
   "[css]": {
     "editor.defaultFormatter": "biomejs.biome"
+  },
+
+  // WebStorm-like navigation
+  "editor.stickyScroll.enabled": true,
+  "breadcrumbs.enabled": true,
+  "breadcrumbs.symbolPath": "on",
+  "outline.collapseItems": "always",
+  "editor.gotoLocation.multipleDefinitions": "goto",
+  "workbench.editor.revealIfOpen": true,
+  "workbench.editor.enablePreview": false,
+  "editor.matchBrackets": "always",
+  "editor.bracketPairColorization.enabled": true,
+  "editor.bracketPairColorization.independentColorPoolPerBracketType": true,
+
+  // TypeScript (monorepo root)
+  "typescript.tsdk": "node_modules/typescript/lib",
+  "typescript.enablePromptUseWorkspaceTsdk": true,
+  "typescript.preferences.includePackageJsonAutoImports": "on",
+  "typescript.updateImportsOnFileMove.enabled": "always",
+  "javascript.updateImportsOnFileMove.enabled": "always",
+
+  // Tailwind CSS v4 (apps/web)
+  "tailwindCSS.includeLanguages": {
+    "typescript": "javascript",
+    "typescriptreact": "javascript"
+  },
+  "tailwindCSS.emmetCompletions": true,
+  "tailwindCSS.experimental.configFile": "apps/web/src/index.css",
+
+  // SQLTools (local SQLite only, no secrets). Back up before editing data.
+  "sqltools.useNodeRuntime": true,
+  "sqltools.connections": [
+    {
+      "name": "SpotDeck SQLite",
+      "driver": "SQLite",
+      "database": "${workspaceFolder:spotdeck}/data/spotdeck.sqlite",
+      "previewLimit": 50
+    }
+  ],
+
+  // Files and workspace
+  "files.trimTrailingWhitespace": true,
+  "files.insertFinalNewline": true,
+  "files.autoSave": "onFocusChange",
+  "files.exclude": {
+    "**/.idea": true,
+    "**/.vscode": false,
+    "**/node_modules": true
+  },
+  "files.watcherExclude": {
+    "**/node_modules/**": true,
+    "**/dist/**": true,
+    "**/coverage/**": true,
+    "**/data/**": true
+  },
+
+  // Git / SCM (WebStorm-like)
+  "git.enableSmartCommit": false,
+  "git.confirmEmptyCommits": true,
+  "git.autofetch": true,
+  "git.openDiffOnClick": true,
+  "git.openRepositoryInParentFolders": "never",
+  "git.mergeEditor": true,
+  "scm.diffDecorations": "all",
+  "scm.diffDecorationsGutterWidth": 4,
+  "scm.diffDecorationsGutterAction": "diff",
+  "scm.defaultViewMode": "tree",
+  "diffEditor.renderSideBySide": true,
+  "diffEditor.useInlineViewWhenSpaceIsLimited": false,
+  "diffEditor.hideUnchangedRegions.enabled": true,
+  "diffEditor.codeLens": true,
+  "diffEditor.experimental.showMoves": true,
+
+  // Testing UI quiet until run
+  "testing.automaticallyOpenPeekView": "never",
+  "testing.automaticallyOpenTestResults": "never",
+  "testing.alwaysRevealTestOnStateChange": false,
+  "testing.followRunningTest": false,
+  "testing.gutterEnabled": true,
+
+  // Workbench chrome
+  "workbench.panel.defaultLocation": "bottom",
+  "workbench.panel.showLabels": true,
+  "workbench.activityBar.orientation": "vertical",
+  "window.commandCenter": false,
+  "explorer.confirmDelete": true,
+
+  // Error Lens
+  "errorLens.enabled": true,
+  "errorLens.enabledInMergeConflict": true,
+  "errorLens.fontStyleItalic": true,
+
+  // Todo Tree
+  "todo-tree.general.statusBar": "none",
+  "todo-tree.tree.showCountsInTree": true,
+  "todo-tree.general.tags": ["TODO", "FIXME", "FIXIT", "FIX", "BUG"],
+
+  // Better Comments
+  "better-comments.multilineComments": true,
+
+  // Bookmarks
+  "bookmarks.saveBookmarksInProject": false,
+  "bookmarks.showCommandsInContextMenu": true,
+
+  // Git Graph
+  "git-graph.commitDetailsView.location": "Docked to Bottom",
+
+  // GitLens quiet chrome
+  "gitlens.plusFeatures.enabled": false,
+  "gitlens.showWhatsNewAfterUpgrades": false,
+  "gitlens.gitkraken.mcp.autoEnabled": false,
+  "gitlens.launchpad.indicator.enabled": false,
+  "gitlens.statusBar.enabled": false,
+  "gitlens.currentLine.enabled": false,
+  "gitlens.codeLens.authors.enabled": false,
+  "gitlens.codeLens.recentChange.enabled": false,
+  "gitlens.blame.avatars": true,
+  "gitlens.hovers.avatars": true,
+  "gitlens.hovers.avatarSize": 64,
+  "gitlens.hovers.changesDiff": "hunk",
+  "gitlens.hovers.currentLine.over": "line",
+  "gitlens.views.commitDetails.files.layout": "tree",
+  "gitlens.views.scm.grouped": true,
+  "gitlens.views.scm.grouped.default": "commits",
+  "gitlens.views.scm.grouped.hiddenViews": {
+    "launchpad": true,
+    "worktrees": true
+  },
+  "git.blame.editorDecoration.enabled": false,
+
+  // Markdownlint
+  "markdownlint.config": {
+    "default": true,
+    "MD001": false,
+    "MD010": false,
+    "MD013": false,
+    "MD022": false,
+    "MD024": false,
+    "MD025": false
   }
 }

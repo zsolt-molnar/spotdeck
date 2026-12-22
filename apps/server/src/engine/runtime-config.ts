@@ -1,14 +1,15 @@
 import {
+  DEFAULT_BEAR_CAPITULATION_PARAMS,
+  DEFAULT_PARAMS_BY_STRATEGY,
   DEFAULT_RUNTIME_CONFIG,
   MAX_SPREAD_PCT_LIMIT,
   MIN_MAKER_TIMEOUT_SEC,
   type RuntimeConfig,
   type RuntimeConfigBody,
+  type StrategyParams,
   decimalString,
-  isTradablePair,
-  pairStringSchema,
   runtimeConfigBodySchema,
-  strategyParamsSchema,
+  strategyParamsSchemaFor,
 } from '@spotdeck/shared';
 import { roundTripFeeRate } from '../strategies/exit-levels.js';
 import { d } from '../utils/decimal.js';
@@ -16,12 +17,34 @@ import { logger } from '../utils/logger.js';
 
 export const DEFAULT_CONFIG: RuntimeConfig = DEFAULT_RUNTIME_CONFIG;
 
+function mergeStrategyParams(current: RuntimeConfig, patch: RuntimeConfigBody): StrategyParams {
+  const nextStrategyId = patch.strategyId ?? current.strategyId;
+  const schema = strategyParamsSchemaFor(nextStrategyId);
+  if (nextStrategyId === current.strategyId) {
+    return schema.parse({ ...current.strategyParams, ...patch.strategyParams });
+  }
+
+  // Switching strategies starts from the new strategy's defaults while preserving shared execution
+  // settings so incompatible thresholds from the previous strategy never leak across schemas.
+  const sharedExecution = {
+    executionMode: current.strategyParams.executionMode,
+    estimatedTakerFeeBps: current.strategyParams.estimatedTakerFeeBps,
+    makerEntryTimeoutSec: current.strategyParams.makerEntryTimeoutSec,
+    makerExitTimeoutSec: current.strategyParams.makerExitTimeoutSec,
+  };
+  return schema.parse({
+    ...DEFAULT_PARAMS_BY_STRATEGY[nextStrategyId],
+    ...sharedExecution,
+    ...patch.strategyParams,
+  });
+}
+
 export function mergeConfig(current: RuntimeConfig, patch: RuntimeConfigBody): RuntimeConfig {
-  const { strategyParams, dryRun: _fixedAtBoot, ...rest } = patch;
+  const { strategyParams: _params, dryRun: _fixedAtBoot, ...rest } = patch;
   return {
     ...current,
     ...rest,
-    strategyParams: strategyParamsSchema.parse({ ...current.strategyParams, ...strategyParams }),
+    strategyParams: mergeStrategyParams(current, patch),
   };
 }
 
@@ -29,15 +52,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** True for a well-formed pair in another quote currency. Malformed pairs are left to validation. */
-function isUntradable(pair: unknown): boolean {
-  const parsed = pairStringSchema.safeParse(pair);
-  return parsed.success && !isTradablePair(parsed.data);
+/** `manual_only` no longer exists. Its saved parameters may belong to any strategy. */
+function replaceManualOnly(saved: unknown): unknown {
+  if (!isRecord(saved) || saved.strategyId !== 'manual_only') {
+    return saved;
+  }
+  logger.warn('Saved strategy manual_only was removed; using threshold_dip');
+  const { strategyParams, ...rest } = saved;
+  const keepParams = isRecord(strategyParams) && 'dipPct' in strategyParams;
+  return { ...rest, strategyId: 'threshold_dip', ...(keepParams ? { strategyParams } : {}) };
 }
 
 /**
- * Moves values saved under older, looser bounds to the nearest allowed value, and drops pairs in
- * quote currencies that are no longer traded. Without this, one
+ * Moves values saved under older, looser bounds to the nearest allowed value. Without this, one
  * outdated field would fail validation and discard every other setting the operator saved.
  * The stored row is not rewritten; it changes only when the operator applies settings.
  */
@@ -52,15 +79,6 @@ function clampSavedSettings(saved: unknown): unknown {
     next.maxSpreadPct = MAX_SPREAD_PCT_LIMIT;
     adjusted.push('maxSpreadPct');
   }
-  if (isUntradable(saved.activePair)) {
-    next.activePair = DEFAULT_CONFIG.activePair;
-    adjusted.push('activePair');
-  }
-  if (Array.isArray(saved.watchPairs) && saved.watchPairs.some(isUntradable)) {
-    const kept = saved.watchPairs.filter((pair) => !isUntradable(pair));
-    next.watchPairs = kept.length > 0 ? kept : DEFAULT_CONFIG.watchPairs;
-    adjusted.push('watchPairs');
-  }
   if (isRecord(saved.strategyParams)) {
     const params = { ...saved.strategyParams };
     for (const key of ['makerEntryTimeoutSec', 'makerExitTimeoutSec'] as const) {
@@ -69,6 +87,14 @@ function clampSavedSettings(saved: unknown): unknown {
         params[key] = MIN_MAKER_TIMEOUT_SEC;
         adjusted.push(key);
       }
+    }
+    if (
+      saved.strategyId === 'bear_capitulation' &&
+      typeof params.maxHoldMinutes === 'number' &&
+      params.maxHoldMinutes < 1
+    ) {
+      params.maxHoldMinutes = DEFAULT_BEAR_CAPITULATION_PARAMS.maxHoldMinutes;
+      adjusted.push('maxHoldMinutes');
     }
     next.strategyParams = params;
   }
@@ -85,7 +111,8 @@ export function loadRuntimeConfig(saved: unknown, dryRun: boolean): RuntimeConfi
     return base;
   }
   try {
-    return mergeConfig(base, runtimeConfigBodySchema.parse(clampSavedSettings(saved)));
+    const current = clampSavedSettings(replaceManualOnly(saved));
+    return mergeConfig(base, runtimeConfigBodySchema.parse(current));
   } catch (err) {
     logger.warn({ err }, 'Saved settings are invalid; using defaults');
     return base;

@@ -1,9 +1,9 @@
 import type {
   Balance,
   BotState,
+  ClosePositionBody,
   EngineControlBody,
-  LimitOrderBody,
-  MarketOrderBody,
+  MarketRegimeSnapshot,
   OrderResult,
   PairInfo,
   RuntimeConfig,
@@ -62,6 +62,16 @@ export function useTicker(pair: string, engineRunning: boolean) {
   });
 }
 
+/** Advice only. The server caches each pair for 120 seconds. */
+export function useMarketRegime(pair: string) {
+  return useQuery({
+    queryKey: ['market-regime', pair],
+    queryFn: () => api<MarketRegimeSnapshot>(`/api/market-regime?pair=${encodeURIComponent(pair)}`),
+    staleTime: 60_000,
+    refetchInterval: 120_000,
+  });
+}
+
 export function usePairs() {
   return useQuery({
     queryKey: ['pairs'],
@@ -112,22 +122,19 @@ function useRefreshOrders() {
   return () => {
     void qc.invalidateQueries({ queryKey: ['orders'] });
     void qc.invalidateQueries({ queryKey: ['balances'] });
+    void qc.invalidateQueries({ queryKey: ['strategy'] });
   };
 }
 
-/** Sends a post-only limit order when `limitPrice` is set, otherwise a market order. */
-export function usePlaceOrder() {
+/** Sells a whole bot-held position at market. */
+export function useClosePosition() {
   return useMutation({
-    mutationFn: ({ limitPrice, ...body }: MarketOrderBody & { limitPrice?: string }) => {
-      const limitBody: LimitOrderBody | null = limitPrice
-        ? { ...body, limitPrice, postOnly: true }
-        : null;
-      return api<OrderResult>(limitBody ? '/api/orders/limit' : '/api/orders/market', {
+    mutationFn: (body: ClosePositionBody) =>
+      api<OrderResult>('/api/positions/close', {
         method: 'POST',
         headers: jsonHeaders,
-        body: JSON.stringify(limitBody ?? body),
-      });
-    },
+        body: JSON.stringify(body),
+      }),
     onSettled: useRefreshOrders(),
   });
 }

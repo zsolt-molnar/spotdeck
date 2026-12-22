@@ -7,7 +7,7 @@ metadata:
 
 # UI terminal components
 
-Copy the patterns in `apps/web/src/components/PriceChartCard.tsx` and `ManualTradePanel.tsx`.
+Copy the patterns in `apps/web/src/components/PriceChartCard.tsx` for charts, and the **Close** button in `StrategyRiskForm.tsx` for actions that place an order.
 
 ## Charts (`lightweight-charts` v5)
 

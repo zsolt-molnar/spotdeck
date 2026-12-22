@@ -7,7 +7,7 @@ metadata:
 
 # Risk policy builder
 
-Before coding, state what the rule blocks, its unit, its safe default, and whether it applies to manual orders, strategy orders or both.
+Before coding, state what the rule blocks, its unit, its safe default, and whether it applies to buys, exits or both. A user's **Close** is an urgent exit.
 
 ## Change these in order
 
@@ -29,6 +29,6 @@ Before coding, state what the rule blocks, its unit, its safe default, and wheth
 
 ## Test each rule
 
-Just below, exactly at and just above the limit; missing and malformed input; manual and strategy orders; a normal and an urgent exit; and an old saved config without the field.
+Just below, exactly at and just above the limit; missing and malformed input; a buy; a normal and an urgent exit; and an old saved config without the field.
 
 Never loosen a default or an existing limit unless the user asked for it. Finish with `daily-gate`.

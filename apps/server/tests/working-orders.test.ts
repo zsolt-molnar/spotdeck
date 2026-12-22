@@ -139,15 +139,6 @@ describe('working orders', () => {
     expect(market.mock.calls[0]?.[0].amount).toBe(d(bought).minus('0.05').toFixed());
   });
 
-  it('blocks ETH/EUR while ETH/USD is held, but not SOL/USD', async () => {
-    const rig = await createRig();
-    await enter(rig, ETH);
-    await enter(rig, 'ETH/EUR');
-    await enter(rig, 'SOL/USD');
-    expect(rig.phase('ETH/EUR')).toBe('ARMED_DIP');
-    expect(rig.phase('SOL/USD')).toBe('HOLDING');
-  });
-
   it('looks an order up instead of resending it when the outcome is unknown', async () => {
     const rig = await createRig();
     const place = rig.paper.placeLimitOrder.bind(rig.paper);
@@ -199,12 +190,12 @@ describe('working orders', () => {
     const rig = await createRig();
     await enter(rig, 'SOL/USD');
     await rig.paper.placeMarketOrder({
-      clientOrderId: 'manual',
+      clientOrderId: 'sold-elsewhere',
       pair: { base: 'SOL', quote: 'USD' },
       side: 'sell',
       amountType: 'base',
       amount: rig.balance('SOL'),
-      triggerSource: 'manual_ui',
+      triggerSource: 'strategy',
     });
     await rig.tick('SOL/USD', '900.00', '900.05');
     expect(rig.manager.positionCount()).toBe(0);
@@ -280,9 +271,124 @@ describe('working orders', () => {
     const second = await createRig(config(), first.db);
     second.feed.set(ETH, '985.00', '985.05');
     await second.manager.recover();
-    // Should be cancelled as a strategy working order (not left open in manual tracking).
+    // Should be cancelled as a strategy working order (not left open).
     expect(await second.paper.getActiveOrders()).toEqual([]);
     expect(second.db.listOrders()[0]?.status).toBe('cancelled');
+  });
+
+  it('cancels a resting sell, then closes the whole position at market', async () => {
+    const rig = await createRig();
+    await enter(rig, ETH);
+    const bought = rig.db.listOrders()[0]?.executedBaseAmount;
+    await rig.tick(ETH, '1000.00', '1000.05');
+    await rig.tick(ETH, '997.00', '997.05');
+    expect(rig.phase(ETH)).toBe('WORKING_SELL');
+
+    const order = await rig.manager.closePosition(ETH, () => rig.paper.getTicker(ETH));
+    expect(order).toMatchObject({
+      side: 'sell',
+      orderType: 'market',
+      status: 'filled',
+      reason: 'user_close',
+      executedBaseAmount: bought,
+    });
+    expect(order.realizedPnlQuote).toBeDefined();
+    expect(await rig.paper.getActiveOrders()).toEqual([]);
+    expect(rig.balance('ETH')).toBe('2');
+    expect(rig.phase(ETH)).toBe('WATCHING');
+    expect(rig.db.listPositions('dry_run')).toEqual([]);
+  });
+
+  it('returns the resting sell when it filled before the close', async () => {
+    const rig = await createRig();
+    await enter(rig, ETH);
+    await rig.tick(ETH, '1000.00', '1000.05');
+    await rig.tick(ETH, '997.00', '997.05');
+    rig.feed.set(ETH, '998.00', '998.05');
+    await rig.paper.getTicker(ETH);
+    const market = vi.spyOn(rig.paper, 'placeMarketOrder');
+    const order = await rig.manager.closePosition(ETH, () => rig.paper.getTicker(ETH));
+    expect(order).toMatchObject({ status: 'filled', reason: 'trailing_take_profit' });
+    expect(market).not.toHaveBeenCalled();
+    expect(rig.balance('ETH')).toBe('2');
+  });
+
+  it('refuses to close while the working order may still fill', async () => {
+    const rig = await createRig();
+    await enter(rig, ETH);
+    await rig.tick(ETH, '1000.00', '1000.05');
+    await rig.tick(ETH, '997.00', '997.05');
+    vi.spyOn(rig.paper, 'cancelOrder').mockRejectedValue(new Error('offline'));
+    const market = vi.spyOn(rig.paper, 'placeMarketOrder');
+    await expect(
+      rig.manager.closePosition(ETH, () => rig.paper.getTicker(ETH)),
+    ).rejects.toMatchObject({ statusCode: 409 });
+    expect(market).not.toHaveBeenCalled();
+    expect(rig.manager.positionCount()).toBe(1);
+    expect(rig.phase(ETH)).toBe('WORKING_SELL');
+  });
+
+  it('reports an unknown close outcome and settles it later without selling twice', async () => {
+    const rig = await createRig();
+    await enter(rig, ETH);
+    const place = rig.paper.placeMarketOrder.bind(rig.paper);
+    const market = vi.spyOn(rig.paper, 'placeMarketOrder').mockImplementationOnce(async (order) => {
+      await place(order);
+      throw new ExchangeError('timeout', { outcomeUnknown: true });
+    });
+    await expect(
+      rig.manager.closePosition(ETH, () => rig.paper.getTicker(ETH)),
+    ).rejects.toMatchObject({ statusCode: 504 });
+    expect(rig.manager.hasUnfinishedOrders()).toBe(true);
+
+    await rig.manager.cancelStrategyOrders();
+    expect(market).toHaveBeenCalledTimes(1);
+    expect(rig.manager.positionCount()).toBe(0);
+    expect(rig.balance('ETH')).toBe('2');
+    expect(rig.db.listOrders()[0]).toMatchObject({ status: 'filled', reason: 'user_close' });
+  });
+
+  it('cancels a working entry by its exchange id', async () => {
+    const rig = await createRig();
+    for (const price of ['1000.00', '1000.00', '1000.00', '975.00', '979.00']) {
+      await rig.tick(ETH, price, d(price).plus('0.05').toFixed(2));
+    }
+    const id = rig.db.listOrders()[0]?.exchangeOrderId ?? '';
+    expect(await rig.manager.cancelById(id)).toMatchObject({ status: 'cancelled' });
+    expect(await rig.manager.cancelById(id)).toBeNull();
+    expect(rig.balance('USD')).toBe('10000');
+  });
+
+  it('cancels a leftover manual order on startup and retries when that fails', async () => {
+    const first = await createRig();
+    first.feed.set(ETH, '1000.00', '1000.05');
+    const placed = await first.paper.placeLimitOrder({
+      clientOrderId: 'old-manual',
+      pair: { base: 'ETH', quote: 'USD' },
+      side: 'buy',
+      amountType: 'quote',
+      amount: '50',
+      limitPrice: '900',
+      postOnly: true,
+      triggerSource: 'strategy',
+    });
+    first.db.saveOrder({ ...placed, triggerSource: 'manual_ui' });
+
+    const second = await createRig(config(), first.db);
+    second.feed.set(ETH, '1000.00', '1000.05');
+    const cancel = vi.spyOn(second.paper, 'cancelOrder').mockRejectedValue(new Error('offline'));
+    await second.manager.recover();
+    expect(second.manager.hasUnfinishedOrders()).toBe(true);
+
+    cancel.mockRestore();
+    await second.manager.cancelLegacyOrders();
+    expect(second.manager.hasUnfinishedOrders()).toBe(false);
+    expect(second.manager.positionCount()).toBe(0);
+    expect(second.balance('USD')).toBe('10000');
+    expect(second.db.listOrders()[0]).toMatchObject({
+      status: 'cancelled',
+      triggerSource: 'manual_ui',
+    });
   });
 
   it('computes realizedToday using UTC midnight boundaries', async () => {

@@ -15,7 +15,7 @@ function limit(partial: Partial<LimitOrderRequest> = {}): LimitOrderRequest {
     amount: '100',
     limitPrice: '1000',
     postOnly: true,
-    triggerSource: 'manual_ui',
+    triggerSource: 'strategy',
     ...partial,
   };
 }
@@ -33,7 +33,7 @@ describe('PaperExchangeProvider', () => {
   });
 
   it('fills market orders across the spread with a 0.09% fee', async () => {
-    const market = { clientOrderId: randomUUID(), pair, triggerSource: 'manual_ui' as const };
+    const market = { clientOrderId: randomUUID(), pair, triggerSource: 'strategy' as const };
     const buy = await paper.placeMarketOrder({
       ...market,
       side: 'buy',
@@ -104,24 +104,9 @@ describe('PaperExchangeProvider', () => {
       side: 'buy',
       amountType: 'quote',
       amount: '99.91',
-      triggerSource: 'manual_ui',
+      triggerSource: 'strategy',
     });
     const frac = (buy.feeAmount ?? '').split('.')[1] ?? '';
     expect(frac.length).toBeLessThanOrEqual(8);
-  });
-
-  it('drops the old EUR balance from a saved wallet unless an open order reserves it', async () => {
-    const eur = { currency: 'EUR', available: '9900', total: '10000' };
-    const usd = { currency: 'USD', available: '7', total: '7' };
-    const restore = async (orders: object[]) => {
-      const saved = JSON.stringify({ balances: [usd, eur], orders });
-      const store = { getPaperState: () => saved, setPaperState: () => {} };
-      const restored = new PaperExchangeProvider(feed, { store });
-      await restored.initialize();
-      return restored.getBalancesSync().map((b) => b.currency);
-    };
-    expect(await restore([])).toEqual(['USD']);
-    const open = { exchangeOrderId: 'x', pair: 'ETH/EUR', status: 'open' };
-    expect(await restore([open])).toEqual(['USD', 'EUR']);
   });
 });

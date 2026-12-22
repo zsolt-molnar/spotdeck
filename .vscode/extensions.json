@@ -1,3 +1,31 @@
 {
-  "recommendations": ["biomejs.biome"]
+  "recommendations": [
+    "biomejs.biome",
+    "bradlc.vscode-tailwindcss",
+    "mtxr.sqltools",
+    "mtxr.sqltools-driver-sqlite",
+    "christian-kohler.npm-intellisense",
+    "christian-kohler.path-intellisense",
+    "mikestead.dotenv",
+    "eg2.vscode-npm-script",
+    "usernamehw.errorlens",
+    "eamodio.gitlens",
+    "mhutchie.git-graph",
+    "donjayamanne.githistory",
+    "gruntfuggly.todo-tree",
+    "pkief.material-icon-theme",
+    "akamud.vscode-theme-onedark",
+    "k--kato.intellij-idea-keybindings",
+    "aaron-bond.better-comments",
+    "alefragnani.bookmarks",
+    "codezombiech.gitignore",
+    "yzhang.markdown-all-in-one",
+    "davidanson.vscode-markdownlint",
+    "arthurlobo.easy-codesnap",
+    "mechatroner.rainbow-csv",
+    "kisstkondoros.vscode-gutter-preview",
+    "naumovs.color-highlight",
+    "tombonnike.vscode-status-bar-format-toggle"
+  ],
+  "unwantedRecommendations": ["dbaeumer.vscode-eslint", "esbenp.prettier-vscode"]
 }

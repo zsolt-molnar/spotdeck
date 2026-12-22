@@ -1,6 +1,5 @@
+import { TRADING_QUOTE } from '@spotdeck/shared';
 import { Decimal } from 'decimal.js';
-
-const FIAT = new Set(['USD', 'EUR', 'GBP']);
 
 /** Null for empty or partly typed input, so callers can show a placeholder. */
 export function toDecimal(value: string | number | null | undefined): Decimal | null {
@@ -45,13 +44,13 @@ export function formatPrice(value: string | undefined): string {
   return parsed ? group(parsed.toFixed(priceDecimals(value))) : '—';
 }
 
-/** Fiat with 2 decimals; crypto with 6, or 8 below one unit, without trailing zeros. */
+/** USD with 2 decimals; crypto with 6, or 8 below one unit, without trailing zeros. */
 export function formatAmount(value: string | undefined, currency: string): string {
   const parsed = toDecimal(value);
   if (!parsed) {
     return '—';
   }
-  if (FIAT.has(currency)) {
+  if (currency === TRADING_QUOTE) {
     return group(parsed.toFixed(2));
   }
   return group(parsed.toDecimalPlaces(parsed.abs().gte(1) ? 6 : 8).toFixed());

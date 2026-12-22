@@ -29,7 +29,7 @@ export function TopStatusBar({ state, strategy, wsStatus }: Props) {
   const heldPositions = Object.values(strategy?.pairs ?? {}).filter(
     (p) => p.positionBaseSize !== undefined,
   ).length;
-  const unprotected = heldPositions > 0 && (!running || state?.config.strategyId === 'manual_only');
+  const unprotected = heldPositions > 0 && !running;
 
   return (
     <header className="border-b border-slate-800 bg-slate-900/80 backdrop-blur">

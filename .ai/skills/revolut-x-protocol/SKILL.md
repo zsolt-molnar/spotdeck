@@ -91,6 +91,18 @@ already be closed. After any cancel, read the final state, because it can fill f
 than quoted prices (`SOL/USD` trades in 0.001), so use the finer of `quote_step` and the quoted
 precision. Round BUY prices down and SELL prices up.
 
+## Public candles (OHLCV)
+
+`GET /api/1.0/public/candles/{symbol}?interval=15&since=<ms>&until=<ms>&region=EEA`
+
+- No auth headers. The symbol uses a **dash** (`BTC-USD`), `interval` is in minutes, and `since` and
+  `until` are epoch milliseconds. Public limit: 20 requests per 10 seconds.
+- Reply: `{ "data": [{ "start", "open", "high", "low", "close", "volume" }], "metadata": { "timestamp", "region" } }`.
+  `start` is a number in ms; prices and volume are strings. 24h of 15m bars is about 96 rows, and the
+  last bar is still forming.
+- Treat rows as untrusted: drop invalid ones, sort by `start`, and expect a short or empty list.
+- SpotDeck calls it through `getPublicCandles`, which works without an API key.
+
 ## PEM permissions
 
 On POSIX, warn or block live trading if private key mode is looser than `0o600`.

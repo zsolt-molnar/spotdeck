@@ -1,4 +1,4 @@
-import type { PairInfo, RuntimeConfig, SymbolPair, Ticker } from '@spotdeck/shared';
+import type { Candle, PairInfo, RuntimeConfig, SymbolPair, Ticker } from '@spotdeck/shared';
 import { pairToSlash } from '@spotdeck/shared';
 import type { IExchangeProvider } from '../../src/core/exchange.interface.js';
 import { type SpotDeckDb, openDb } from '../../src/db/sqlite.js';
@@ -52,6 +52,7 @@ const unsupported = async (): Promise<never> => {
 export class FakeFeed implements IExchangeProvider {
   readonly id = 'fake';
   readonly prices = new Map<string, Ticker>();
+  readonly candles = new Map<string, Candle[]>();
 
   set(pair: string, bid: string, ask: string, ts = new Date().toISOString()): Ticker {
     const t = ticker(pair, bid, ask, ts);
@@ -62,7 +63,7 @@ export class FakeFeed implements IExchangeProvider {
   async initialize(): Promise<void> {}
 
   async getSupportedPairs(): Promise<PairInfo[]> {
-    return ['BTC/USD', 'BTC/EUR', 'ETH/USD', 'ETH/EUR', 'SOL/USD'].map(pairInfo);
+    return ['BTC/USD', 'BTC/USDC', 'ETH/USD', 'SOL/USD'].map(pairInfo);
   }
 
   async getTicker(pair: SymbolPair | string): Promise<Ticker> {
@@ -71,6 +72,10 @@ export class FakeFeed implements IExchangeProvider {
       throw new Error(`No price for ${pairToSlash(pair)}`);
     }
     return t;
+  }
+
+  async getPublicCandles(pair: SymbolPair): Promise<Candle[]> {
+    return this.candles.get(pairToSlash(pair)) ?? [];
   }
 
   getBalances = unsupported;
@@ -109,7 +114,7 @@ export async function createRig(
   const bus = new EventBus();
   const manager = new WorkingOrderManager({
     provider: paper,
-    strategy,
+    strategy: () => strategy,
     risk,
     bus,
     db,

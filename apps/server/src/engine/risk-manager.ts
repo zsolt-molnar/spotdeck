@@ -6,7 +6,6 @@ import type {
   PairInfo,
   RuntimeConfig,
   Ticker,
-  TriggerSource,
 } from '@spotdeck/shared';
 import { pairToSlash } from '@spotdeck/shared';
 import { Decimal, d, dStr, floorToStep } from '../utils/decimal.js';
@@ -67,7 +66,7 @@ export function isBelowMinimum(base: Decimal, price: string, info?: PairInfo): b
 
 export class RiskManager {
   private readonly lastBuyAtByPair = new Map<string, number>();
-  private readonly lastSellAt = new Map<string, number>();
+  private readonly lastSellAtByPair = new Map<string, number>();
 
   constructor(private config: RuntimeConfig) {}
 
@@ -75,17 +74,17 @@ export class RiskManager {
     this.config = config;
   }
 
-  recordOrder(pair: string, side: OrderSide, source: TriggerSource, now = Date.now()): void {
+  recordOrder(pair: string, side: OrderSide, now = Date.now()): void {
     if (side === 'buy') {
       this.lastBuyAtByPair.set(pair, now);
     } else {
-      this.lastSellAt.set(`${source}:${pair}`, now);
+      this.lastSellAtByPair.set(pair, now);
     }
   }
 
   /** Call once a sell is confirmed closed, so its replacement is not seen as a duplicate. */
-  releaseSellLock(pair: string, source: TriggerSource): void {
-    this.lastSellAt.delete(`${source}:${pair}`);
+  releaseSellLock(pair: string): void {
+    this.lastSellAtByPair.delete(pair);
   }
 
   check<T extends OrderRequest>(
@@ -201,7 +200,7 @@ export class RiskManager {
           `Insufficient ${base}: need ${baseAmount.toFixed(8)}, have ${baseAvailable.toFixed(8)}`,
         );
       }
-      const lastSell = this.lastSellAt.get(`${request.triggerSource}:${pair}`);
+      const lastSell = this.lastSellAtByPair.get(pair);
       if (lastSell !== undefined && now - lastSell < DUPLICATE_SELL_LOCK_MS) {
         reasons.push(`Duplicate sell on ${pair}`);
       }
@@ -227,26 +226,19 @@ export class RiskManager {
       reasons.push(`Cooldown active on ${pair} (${this.config.cooldownSeconds}s)`);
     }
 
-    const { quote, base } = order.pair;
+    const { quote } = order.pair;
     const maxLoss = d(this.config.maxDailyLossQuote);
     const realized = d(ctx.realizedTodayByQuote?.[quote] ?? '0');
     if (maxLoss.gt(0) && realized.lte(maxLoss.neg())) {
       reasons.push(`Daily loss limit reached: ${realized.toFixed(2)} ${quote}`);
     }
 
-    if (order.triggerSource !== 'strategy') {
-      return;
-    }
     const exposed = ctx.exposedPairs ?? [];
     if (exposed.includes(pair)) {
       reasons.push(`Already exposed to ${pair}`);
     }
     if (exposed.length >= this.config.maxOpenPositions) {
       reasons.push(`Max open positions reached (${this.config.maxOpenPositions})`);
-    }
-    const sameBase = exposed.find((p) => p !== pair && p.split('/')[0] === base);
-    if (this.config.preventDuplicateBaseAsset && sameBase) {
-      reasons.push(`Already exposed to ${base} through ${sameBase}`);
     }
   }
 }

@@ -41,7 +41,7 @@ describe('web format helpers', () => {
     expect(formatSignedPct('1.567')).toBe('+1.57%');
     expect(formatSignedPct('-0.4')).toBe('-0.40%');
     expect(formatPnl('0.012345', 'USD')).toBe('+0.0123 USD');
-    expect(formatPnl('-12.345', 'EUR')).toBe('-12.35 EUR');
+    expect(formatPnl('-12.345', 'USD')).toBe('-12.35 USD');
     expect(formatPnl('0', 'USD')).toBe('0.00 USD');
     expect(pnlColor('1')).toBe('text-emerald-400');
     expect(pnlColor('-1')).toBe('text-rose-400');

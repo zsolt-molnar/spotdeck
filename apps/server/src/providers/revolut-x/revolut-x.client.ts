@@ -1,11 +1,19 @@
 import type { KeyObject } from 'node:crypto';
-import { type PairInfo, pairToDash, pairToSlash } from '@spotdeck/shared';
+import {
+  type Candle,
+  type PairInfo,
+  type SymbolPair,
+  pairToDash,
+  pairToSlash,
+} from '@spotdeck/shared';
+import { z } from 'zod';
 import { ExchangeError } from '../../core/exchange.error.js';
 import { d, dStr, midPrice, spreadPct } from '../../utils/decimal.js';
 import { logger } from '../../utils/logger.js';
 import { buildAuthHeaders } from './revolut-x.auth.js';
 import type {
   RevolutXBalanceRaw,
+  RevolutXCandlesRaw,
   RevolutXOrderBody,
   RevolutXOrderBookLevel,
   RevolutXOrderBookRaw,
@@ -26,6 +34,15 @@ export interface RevolutXClientOptions {
   rateLimitMaxDelayMs?: number;
   sleepImpl?: (ms: number) => Promise<void>;
 }
+
+export type PublicRequestOptions = Omit<RevolutXClientOptions, 'apiKey' | 'privateKey'>;
+
+/** A hung request would otherwise stall the engine and its stop-loss checks. */
+const REQUEST_TIMEOUT_MS = 10_000;
+const DEFAULT_RATE_LIMIT_RETRIES = 3;
+const DEFAULT_RATE_LIMIT_BASE_MS = 500;
+const DEFAULT_RATE_LIMIT_MAX_MS = 5_000;
+const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 function isBuySide(side: string | undefined): boolean {
   if (!side) {
@@ -124,6 +141,107 @@ export function parseOrderBook(
   };
 }
 
+/** GET without auth headers, so it also works when no API key is configured. */
+export async function requestPublicJson<T>(
+  opts: PublicRequestOptions,
+  apiPath: string,
+): Promise<T> {
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const maxRetries = opts.maxRateLimitRetries ?? DEFAULT_RATE_LIMIT_RETRIES;
+  const sleep = opts.sleepImpl ?? defaultSleep;
+  const url = `${opts.baseUrl.replace(/\/$/, '')}${apiPath}`;
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetchImpl(url, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    if (res.status === 429 && attempt < maxRetries) {
+      const delayMs = parseRetryAfterMs(
+        res.headers.get('retry-after'),
+        attempt,
+        opts.rateLimitBaseDelayMs ?? DEFAULT_RATE_LIMIT_BASE_MS,
+        opts.rateLimitMaxDelayMs ?? DEFAULT_RATE_LIMIT_MAX_MS,
+      );
+      logger.warn(
+        { status: 429, path: apiPath, attempt, delayMs },
+        'Revolut X public 429; backing off',
+      );
+      await sleep(delayMs);
+      continue;
+    }
+    if (!res.ok) {
+      const text = await res.text();
+      throw new ExchangeError(`Revolut X public ${res.status}: ${text}`, {
+        code: 'REVX_PUBLIC',
+        status: res.status,
+        retryable: res.status === 429 || res.status === 408 || res.status >= 500,
+      });
+    }
+    return (await res.json()) as T;
+  }
+}
+
+const candlePriceSchema = z.union([z.string(), z.number()]).transform((raw, ctx) => {
+  try {
+    const price = d(raw);
+    if (price.isFinite() && price.gt(0)) {
+      return dStr(price);
+    }
+  } catch {
+    // reported below
+  }
+  ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'must be a positive price' });
+  return z.NEVER;
+});
+
+const candleSchema = z
+  .object({
+    start: z.number().int().positive(),
+    open: candlePriceSchema,
+    high: candlePriceSchema,
+    low: candlePriceSchema,
+    close: candlePriceSchema,
+  })
+  .refine((c) => d(c.high).gte(c.low), 'high is below low');
+
+/** Drops unusable rows, then returns one bar per start time, oldest first. */
+export function parseCandles(raw: unknown): Candle[] {
+  const rows = raw && typeof raw === 'object' && 'data' in raw ? raw.data : raw;
+  if (!Array.isArray(rows)) {
+    return [];
+  }
+  const byStart = new Map<number, Candle>();
+  for (const row of rows) {
+    const parsed = candleSchema.safeParse(row);
+    if (parsed.success) {
+      byStart.set(parsed.data.start, parsed.data);
+    }
+  }
+  return [...byStart.values()].sort((a, b) => a.start - b.start);
+}
+
+export async function fetchPublicCandles(
+  opts: PublicRequestOptions,
+  pair: SymbolPair,
+  intervalMin: number,
+  sinceMs: number,
+  untilMs: number,
+): Promise<Candle[]> {
+  const query = new URLSearchParams({
+    interval: String(intervalMin),
+    since: String(sinceMs),
+    until: String(untilMs),
+    region: 'EEA',
+  });
+  const symbol = encodeURIComponent(pairToDash(pair));
+  const raw = await requestPublicJson<RevolutXCandlesRaw>(
+    opts,
+    `/api/1.0/public/candles/${symbol}?${query}`,
+  );
+  return parseCandles(raw);
+}
+
 export class RevolutXClient {
   private readonly baseUrl: string;
   private readonly apiKey: string;
@@ -135,18 +253,16 @@ export class RevolutXClient {
   private readonly sleepImpl: (ms: number) => Promise<void>;
   private tickersCache: { at: number; rows: RevolutXTickerRaw[] } | null = null;
   private static readonly TICKERS_TTL_MS = 1000;
-  /** A hung request would otherwise stall the engine and its stop-loss checks. */
-  private static readonly REQUEST_TIMEOUT_MS = 10_000;
 
   constructor(opts: RevolutXClientOptions) {
     this.baseUrl = opts.baseUrl.replace(/\/$/, '');
     this.apiKey = opts.apiKey;
     this.privateKey = opts.privateKey;
     this.fetchImpl = opts.fetchImpl ?? fetch;
-    this.maxRateLimitRetries = opts.maxRateLimitRetries ?? 3;
-    this.rateLimitBaseDelayMs = opts.rateLimitBaseDelayMs ?? 500;
-    this.rateLimitMaxDelayMs = opts.rateLimitMaxDelayMs ?? 5_000;
-    this.sleepImpl = opts.sleepImpl ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this.maxRateLimitRetries = opts.maxRateLimitRetries ?? DEFAULT_RATE_LIMIT_RETRIES;
+    this.rateLimitBaseDelayMs = opts.rateLimitBaseDelayMs ?? DEFAULT_RATE_LIMIT_BASE_MS;
+    this.rateLimitMaxDelayMs = opts.rateLimitMaxDelayMs ?? DEFAULT_RATE_LIMIT_MAX_MS;
+    this.sleepImpl = opts.sleepImpl ?? defaultSleep;
   }
 
   async requestAuth<T>(
@@ -179,7 +295,7 @@ export class RevolutXClient {
         method,
         headers,
         body: bodyStr || undefined,
-        signal: AbortSignal.timeout(RevolutXClient.REQUEST_TIMEOUT_MS),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
       if (res.status === 429 && attempt < this.maxRateLimitRetries) {
         const delayMs = parseRetryAfterMs(
@@ -207,37 +323,27 @@ export class RevolutXClient {
   }
 
   async requestPublic<T>(apiPath: string): Promise<T> {
-    const url = `${this.baseUrl}${apiPath}`;
-    for (let attempt = 0; ; attempt++) {
-      const res = await this.fetchImpl(url, {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(RevolutXClient.REQUEST_TIMEOUT_MS),
-      });
-      if (res.status === 429 && attempt < this.maxRateLimitRetries) {
-        const delayMs = parseRetryAfterMs(
-          res.headers.get('retry-after'),
-          attempt,
-          this.rateLimitBaseDelayMs,
-          this.rateLimitMaxDelayMs,
-        );
-        logger.warn(
-          { status: 429, path: apiPath, attempt, delayMs },
-          'Revolut X public 429; backing off',
-        );
-        await this.sleepImpl(delayMs);
-        continue;
-      }
-      if (!res.ok) {
-        const text = await res.text();
-        throw new ExchangeError(`Revolut X public ${res.status}: ${text}`, {
-          code: 'REVX_PUBLIC',
-          status: res.status,
-          retryable: res.status === 429 || res.status === 408 || res.status >= 500,
-        });
-      }
-      return (await res.json()) as T;
-    }
+    return requestPublicJson<T>(this.publicOptions(), apiPath);
+  }
+
+  async getPublicCandles(
+    pair: SymbolPair,
+    intervalMin: number,
+    sinceMs: number,
+    untilMs: number,
+  ): Promise<Candle[]> {
+    return fetchPublicCandles(this.publicOptions(), pair, intervalMin, sinceMs, untilMs);
+  }
+
+  private publicOptions(): PublicRequestOptions {
+    return {
+      baseUrl: this.baseUrl,
+      fetchImpl: this.fetchImpl,
+      maxRateLimitRetries: this.maxRateLimitRetries,
+      rateLimitBaseDelayMs: this.rateLimitBaseDelayMs,
+      rateLimitMaxDelayMs: this.rateLimitMaxDelayMs,
+      sleepImpl: this.sleepImpl,
+    };
   }
 
   async getPairs(): Promise<PairInfo[]> {
@@ -300,7 +406,7 @@ export class RevolutXClient {
     const dash = pairToDash(pair);
     const rows = await this.getTickers();
 
-    // Exact symbol match only (avoid BTC/EURR matching BTC/EUR via substring mistakes).
+    // Exact symbol match only (a substring match would confuse BTC/USD with BTC/USDC).
     // Prefer rows that already have bid/ask.
     const candidates = rows.filter((t) => {
       const sym = String(t.symbol);

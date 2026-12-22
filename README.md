@@ -9,8 +9,9 @@ Operator and developer handbook for a self-hosted **spot** trading bot on **Revo
 > **Know these before trading**
 >
 > - The engine always boots **stopped**. After every restart you must press **Start**.
-> - Stops are checked by polling and are not resting on the exchange. **Open positions have no stop-loss** while the engine is paused or stopped, the strategy is `manual_only`, or the server is down.
-> - **Emergency Stop does not sell.** It cancels strategy orders and leaves positions open.
+> - Stops are checked by polling and are not resting on the exchange. **Open positions have no stop-loss** while the engine is paused or stopped, or the server is down.
+> - **Emergency Stop does not sell.** It cancels strategy orders and leaves positions open. Use **Close** on each position to sell it.
+> - **There is no manual trading.** SpotDeck sells only positions the bot opened. Trade anything else on Revolut X.
 
 ## 1. Architecture & Stack
 
@@ -112,9 +113,9 @@ Copy `.env.example` to `.env` in the repo root. Variables already set in the she
 3. Stop the server and [back up the database](#database-backup-and-reset).
 4. Set `DRY_RUN=false` in `.env` and start the server.
 5. Check that the deck shows **Live Trading** and your real balances.
-6. Press **Start** and confirm. Starting the engine and placing a manual order each require `confirmLiveTrading: true`, which the deck sends after its dialog.
+6. Press **Start** and confirm. Starting the engine and closing a position each require `confirmLiveTrading: true`, which the deck sends after its dialog.
 
-To go back, press **Emergency Stop**, deal with open positions and manual orders, set `DRY_RUN=true`, and restart. Live positions are not managed in paper mode.
+To go back, press **Emergency Stop**, **Close** any open positions, set `DRY_RUN=true`, and restart. Live positions are not managed in paper mode.
 
 ## 3. How Autotrading Operates
 
@@ -123,40 +124,56 @@ To go back, press **Emergency Stop**, deal with open positions and manual orders
 The next tick is scheduled `pollIntervalMs` (default `5000`) after the previous one ends. While running, each tick:
 
 1. Fetches prices for the watchlist, the chart pair, and every pair with a position or order. A pair without a fresh price is skipped.
-2. Refreshes balances and updates manual orders.
+2. Refreshes balances.
 3. Handles each pair, open positions first: settle the working order, then ask the strategy for a signal.
 4. Passes every signal through `RiskManager` before sending an order.
 
-The **watchlist** decides what is traded. The **chart pair** affects only the chart and the manual ticket. Removing a pair from the watchlist stops new entries, but an open position keeps its exits.
+The **watchlist** decides what is traded. The **chart pair** affects only the chart and the market condition advice. Removing a pair from the watchlist stops new entries, but an open position keeps its exits.
 
-### `threshold_dip` lifecycle
+### Regime strategies
 
-Each pair has its own state and at most one position.
+SpotDeck ships **3 spot-only regime strategies**. Each pair tracks its own state and at most one open position, and switching strategies via **Apply** (`POST /api/config`) cancels working strategy orders and transfers open `strategy_positions` (including `trailingPeak`) to the new strategy so stops and exits remain active.
+
+| Strategy | Regime fit | Entry mechanics | Exit mechanics |
+| --- | --- | --- | --- |
+| `threshold_dip` | Neutral / choppy | Arms `ARMED_DIP` when `ask` drops `dipPct` below the `lookbackMinutes` mid-price peak (3+ ticks), buys when `ask` rebounds `reboundConfirmPct` off `localTrough` while still discounted | Fee-aware `takeProfitPct` arms `TRAILING_EXIT`, sells on `trailDropPct` pullback; market `stopLossPct` and optional losing-position `maxHoldMinutes` time-stop |
+| `bull_momentum` | Bullish trend | Warms up `Decimal` `fastEMA` (`fastEmaTicks`) and `slowEMA` (`slowEmaTicks`); buys only when `fastEMA > slowEMA` **and** `ask >= rollingHigh * (1 + breakoutBufferPct / 100)` over prior `breakoutLookbackMinutes` ticks | Fee-aware `takeProfitPct` + wider `trailDropPct` trailing exit; market `stopLossPct` and optional `maxHoldMinutes` time-stop |
+| `bear_capitulation` | Bearish / defensive cash | Stays in cash until `ask` flushes `flushDropPct` below the `lookbackMinutes` peak; resets `stabilizeCount` on every new low (falling-knife guard) and buys only after `stabilizeTicks` consecutive non-new-low ticks plus `reboundConfirmPct` bounce | Tight market `stopLossPct`, fee-aware `takeProfitPct` + `trailDropPct` bounce exit, and **mandatory** `maxHoldMinutes` (`>= 1`) market time-stop so holdings never stagnate in a downtrend |
 
 ```mermaid
 stateDiagram-v2
   [*] --> WATCHING
-  WATCHING --> ARMED_DIP: ask is dipPct below the peak
+  WATCHING --> ARMED_DIP: dipPct / flushDropPct hit (dip & bear)
   ARMED_DIP --> WATCHING: recovered without an entry
-  ARMED_DIP --> HOLDING: rebound confirmed, buy filled
+  ARMED_DIP --> HOLDING: rebound (and stabilizeTicks) confirmed, buy filled
+  WATCHING --> HOLDING: fastEMA > slowEMA breakout filled (bull_momentum)
   HOLDING --> TRAILING_EXIT: bid reaches the target
   TRAILING_EXIT --> HOLDING: bid below the no-loss floor
   TRAILING_EXIT --> WATCHING: trailing exit or stop filled
   HOLDING --> WATCHING: stop-loss or time-stop filled
 ```
 
-While an order is open, the deck shows `WORKING_BUY` or `WORKING_SELL`. State follows confirmed fills, never sent signals.
-
-| Step | Rule |
-| --- | --- |
-| Peak | Highest mid price within `lookbackMinutes`; needs at least 3 samples |
-| Buy | Ask has risen `reboundConfirmPct` from the low, and is still at least `dipPct − reboundConfirmPct` below the peak |
-| Target | Entry + `takeProfitPct` + fee allowance; starts trailing and does not sell yet |
-| Trailing exit | Bid falls `trailDropPct` from its trailing peak |
-| Stop-loss | Bid falls `stopLossPct` below entry; `0` disables it |
-| Time-stop | Held longer than `maxHoldMinutes` and below entry; `0` (default) disables it |
+While an order is open, the deck shows `WORKING_BUY` or `WORKING_SELL`. State follows confirmed fills, never sent signals, and sells always submit the exact `executedBaseAmount` (`amountType: 'base'`).
 
 The fee allowance is 0.10% in `maker_prefer` mode and twice the taker fee in `market_only` mode. Target and floors also never go below the position's real cost after fees.
+
+### Market condition advice
+
+The **Market Condition** card reads the last 24 hours of public 15-minute candles for the chart pair and recommends a strategy and preset. It is advice only: **the bot never switches strategy by itself**. **Load Recommended** fills the draft form, and nothing changes until you press **Apply**. The button shows **Active** when the saved settings already match, ignoring the watchlist.
+
+Rules are checked from top to bottom, and the first match wins:
+
+| Regime | Condition | Recommends |
+| --- | --- | --- |
+| `bearish_flush` | EMA20 < EMA50, and at least 3.5% below the 24h high or down 3.5% in 24h | `bear_capitulation` + `deep_flush`, or `defensive_bounce` if the 24h range is under 5% |
+| `bullish` | EMA20 > EMA50, up more than 0.4% in 6h, at most 1.5% below the 24h high | `bull_momentum` + `bull_breakout`, or `bull_pullback` if more than 0.75% below the high |
+| `low_vol` | 24h range under 1.2% and EMAs within 0.3% | `threshold_dip` + `balanced_24h` |
+| `choppy` | Anything else | `threshold_dip` + `choppy_range`, or `balanced_24h` if the 24h range is over 3.5% |
+
+- A slow downtrend that has not dropped 3.5% usually counts as `choppy`. The card then warns that dip buys go against the trend.
+- The advice covers one pair, but **Apply** affects the whole watchlist. Loading also resets the watchlist, spread and cooldown to the preset's values; order size and daily loss stay yours.
+
+`GET /api/market-regime?pair=BTC/USD` returns the same result. `pair` is optional, defaults to `BTC/USD` and must be quoted in USD. Results are cached for 120 seconds per pair. It returns `503` when candles cannot be loaded, there are fewer than 50, or the newest is over an hour old.
 
 ### Maker-first execution
 
@@ -175,50 +192,54 @@ SpotDeck assumes Revolut X charges **0% maker** and **0.09% taker** (`estimatedT
 
 ### Presets
 
-From `packages/shared/src/presets.ts`. All values are percentages unless marked.
+From `packages/shared/src/presets.ts`, grouped by strategy. Every preset satisfies `takeProfitPct - trailDropPct > 0.38%` and clears worst-case round-trip taker fees plus its spread limit. All thresholds are percentages unless marked.
 
-| Preset | Use when | Lookback | Dip | Rebound | Take profit | Trail | Stop | Max spread | Cooldown | Entry / exit timeout |
+| Strategy | Preset | Use when | Entry thresholds | Take profit | Trail | Stop | Max hold | Max spread | Cooldown | Entry / exit timeout |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| **Smoke 1-2h** | Checking that everything works, in paper mode | 30 min | 0.75 | 0.15 | 0.55 | 0.15 | 1.2 | 0.15 | 30 s | 35 / 25 s |
-| **Choppy** | Sideways market | 45 min | 1.25 | 0.20 | 0.75 | 0.20 | 1.75 | 0.20 | 45 s | 35 / 25 s |
-| **Balanced 24h+** | Mixed or unclear market, unattended runs | 60 min | 2.0 | 0.30 | 1.15 | 0.25 | 2.5 | 0.25 | 60 s | 40 / 25 s |
-| **Bull Pullback** | Uptrend with brief pullbacks | 90 min | 1.4 | 0.25 | 1.35 | 0.35 | 2.2 | 0.25 | 60 s | 30 / 30 s |
-| **High-Vol Flush** | Sharp sell-off | 120 min | 3.8 | 0.55 | 2.2 | 0.45 | 4.5 | 0.35 | 120 s | 60 / 40 s |
-| **Manual Only** | You place every order yourself | – | – | – | – | – | – | – | – | – |
+| `threshold_dip` | **Smoke 1-2h** (`smoke_test`) | Paper verification | Lookback 30m, Dip 0.75, Rebound 0.15 | 0.55 | 0.15 | 1.2 | user | 0.15 | 30 s | 35 / 25 s |
+| `threshold_dip` | **Choppy** (`choppy_range`) | Sideways range | Lookback 45m, Dip 1.25, Rebound 0.20 | 0.75 | 0.20 | 1.75 | user | 0.20 | 45 s | 35 / 25 s |
+| `threshold_dip` | **Balanced 24h+** (`balanced_24h`, default) | Mixed / unattended | Lookback 60m, Dip 2.0, Rebound 0.30 | 1.15 | 0.25 | 2.5 | user | 0.25 | 60 s | 40 / 25 s |
+| `bull_momentum` | **Bull Breakout** (`bull_breakout`, default) | Strong uptrend | EMA 12/36, Breakout 30m, Buffer 0.15 | 1.8 | 0.55 | 2.2 | user | 0.25 | 60 s | 30 / 30 s |
+| `bull_momentum` | **Bull Pullback** (`bull_pullback`) | Steady uptrend | EMA 10/30, Breakout 20m, Buffer 0.05 | 1.35 | 0.35 | 2.0 | user | 0.25 | 45 s | 30 / 25 s |
+| `bear_capitulation` | **Deep Flush** (`deep_flush`, default) | Sharp bear sell-off | Lookback 120m, Flush 4.0, Stabilize 4 ticks, Rebound 0.50 | 1.6 | 0.35 | 2.5 | 120 min | 0.35 | 120 s | 45 / 30 s |
+| `bear_capitulation` | **Defensive Bounce** (`defensive_bounce`) | Cautious bear bounce | Lookback 90m, Flush 3.2, Stabilize 5 ticks, Rebound 0.45 | 1.1 | 0.25 | 1.8 | 60 min | 0.25 | 90 s | 40 / 25 s |
 
-- A preset only fills in the form. Press **Apply** to use it.
-- Automatic presets also set the watchlist to `BTC/USD`, `ETH/USD`, `SOL/USD` and use `maker_prefer`.
-- Order size, daily loss, position limit, max hold and poll interval keep your values.
-- **Manual Only** leaves open positions without a stop-loss.
+- Switching strategies in the deck auto-loads that strategy's default preset into the draft form. Press **Apply** to activate it.
+- All automatic presets set the watchlist to `BTC/USD`, `ETH/USD`, `SOL/USD` and use `maker_prefer`.
+- Order size, daily loss, open position limit and poll interval always keep your values (`maxHoldMinutes` is also kept for `threshold_dip` and `bull_momentum`, while `bear_capitulation` presets set a mandatory anti-baghold time-stop).
 
 ## 4. Risk Gates & Safety Controls
 
-Every manual and strategy order passes `apps/server/src/engine/risk-manager.ts`. Blocked orders are saved in `risk_rejections` and shown in the deck.
+Every order, including **Close**, passes `apps/server/src/engine/risk-manager.ts`. Blocked orders are saved in `risk_rejections` and shown in the deck.
 
 | Gate | Default | Applies to | Behavior |
 | --- | --- | --- | --- |
 | Ticker checks | always on | All orders | Blocks missing, invalid or inverted prices, and prices older than 30 s or 6 polls, whichever is longer |
-| `maxSpreadPct` | `0.25` (max `5`) | All except strategy market exits | A wide spread can delay a maker profit exit, but never a stop |
-| `maxOrderQuoteSize` | `100` | All except strategy exits | Also the size of each strategy buy |
-| `maxOpenPositions` | `3` | Strategy buys | Counts positions and working strategy orders |
+| `maxSpreadPct` | `0.25` (max `5`) | All except market exits | A wide spread can delay a maker profit exit, but never a stop |
+| `maxOrderQuoteSize` | `100` | Buys | Also the size of each buy |
+| `maxOpenPositions` | `3` | Buys | Counts positions and working strategy orders |
 | `maxDailyLossQuote` | `50` | All buys | Blocks buys once the day's net realized strategy loss reaches the limit. Resets at **00:00 UTC**; `0` disables it |
 | `cooldownSeconds` | `60` | All buys, per pair | Counted from the last buy order. **Sells are never blocked by it** |
-| `preventDuplicateBaseAsset` | `true` | Strategy buys | Blocks a second pair with the same base, such as `BTC/EUR` while holding `BTC/USD`. No effect today, because only USD pairs can be traded |
-| One position per pair | always on | Strategy buys | No averaging down |
-| Duplicate sell lock | 3 s | Sells, per pair and source | Prevents a double sell; released once the first sell closes |
-| Balance, minimum size, step | from the exchange | All orders | Strategy exits shrink to the available balance |
+| One position per pair | always on | Buys | No averaging down |
+| Duplicate sell lock | 3 s | Sells, per pair | Prevents a double sell; released once the first sell closes |
+| Balance, minimum size, step | from the exchange | All orders | Exits shrink to the available balance |
 
 The daily loss limit ignores unrealized losses and does not close positions.
 
 ### Stop controls
 
-| Action | Strategy orders | Manual orders | Positions |
-| --- | --- | --- | --- |
-| **Pause** | Cancelled | Kept | Kept, **no stop-loss** |
-| **Emergency Stop** | Cancelled | Kept | Kept, **no stop-loss** |
-| `Ctrl+C` / `SIGTERM` | Cancelled | Kept | Saved, **no stop-loss** |
+| Action | Working orders | Positions |
+| --- | --- | --- |
+| **Pause** | Cancelled | Kept, **no stop-loss** |
+| **Emergency Stop** | Cancelled | Kept, **no stop-loss** |
+| **Close** (one position) | Cancelled for that pair | Sold at market |
+| `Ctrl+C` / `SIGTERM` | Cancelled | Saved, **no stop-loss** |
 
-Pause and Emergency Stop differ only in the state shown. To get out completely, press **Emergency Stop**, cancel manual orders, then sell from the manual ticket. Manual sells do not update the strategy's position. After the next **Start**, its next exit signal sells up to the recorded size **from whatever balance of that asset is left**, or clears the position if too little remains.
+Pause and Emergency Stop differ only in the state shown. To get out completely, press **Emergency Stop**, then **Close** on every held position in the Strategy & Risk card.
+
+**Close** (`POST /api/positions/close`) sells the whole position at market and works while running, paused or stopped. It first confirms that any working order on the pair is closed, and refuses with `409` if it cannot. The pair stays on the watchlist, so a running bot may buy it again after the cooldown.
+
+If you sell a bot-held coin on Revolut X instead, SpotDeck does not notice. The next exit or **Close** sells up to the recorded size **from whatever balance of that asset is left**, or clears the position if too little remains.
 
 ### Crash recovery
 
@@ -226,7 +247,7 @@ Orders are saved in `strategy_positions` before they are sent. On boot the serve
 
 1. Restores positions, including entry cost and trailing peak, for the current mode.
 2. Looks up unfinished orders on the exchange and books any fills.
-3. Cancels leftover strategy orders and keeps tracking manual ones.
+3. Cancels leftover orders, including manual ones placed before manual trading was removed.
 4. Reloads recent prices for the lookback window.
 5. Stays **stopped** until you press **Start**.
 
@@ -281,8 +302,9 @@ The report also labels the sample: fewer than 15 closed strategy trades is `stru
 | `Stale ticker for …`, `no fresh price, skipped this tick` | No recent price, so nothing is traded **and stops are not checked** for that pair | Check the network and rate limits |
 | `order outcome unknown, checking with the exchange` (408, 5xx, timeout) | The order may exist. It is looked up by `clientOrderId` and never resent | Wait. It is dropped after at least 3 empty lookups and 30 s. In live mode, also check Revolut X |
 | `Revolut X 429; backing off` | Rate limited; retried up to 3 times | Raise `pollIntervalMs` or trim the watchlist. Without keys, add them |
+| Market Condition card shows `Unavailable` | Candles are missing, too few or too old. Trading is not affected | Wait; it retries every 2 minutes |
 | `Daily loss limit reached` | Buys are blocked until 00:00 UTC | Review the trades before raising the limit |
-| `… have no stop-loss until auto-trading resumes` | Positions are unprotected | Press **Start**, or sell manually |
+| `… have no stop-loss until auto-trading resumes` | Positions are unprotected | Press **Start**, or **Close** the positions |
 | `Refusing live trading: private key mode …` | Key file is readable by others | `chmod 600 secrets/revx_key.pem` |
 | `Private key file not found` | `REVX_API_KEY` is set but the key file is missing | Fix `REVX_PRIVATE_KEY_PATH`, or clear the API key |
 | `Cannot find module …/shared/dist/index.js` | `packages/shared` is not built | `npx tsc -b packages/shared --force` |
@@ -346,8 +368,8 @@ Rules and `trading-quant-specialist` are generated files; the rest are symlinks.
 ### Add a strategy
 
 1. Implement `IStrategy` (`apps/server/src/core/strategy.interface.ts`) in `apps/server/src/strategies/`. `onTick` only proposes a signal; change holdings only in the order callbacks.
-2. Add its ID to `strategyIdSchema` in `packages/shared/src/api.schemas.ts`, and register it in `apps/server/src/index.ts`.
-3. Update `apps/server/src/engine/bot-engine.ts`. It currently runs the first strategy that is not `manual_only`, whatever `strategyId` says.
-4. Add controls in `apps/web/src/components/StrategyRiskForm.tsx`, and tests.
+2. Add its ID to `strategyNameSchema` and its parameter Zod schema in `packages/shared/src/api.schemas.ts`, plus fee-safe presets in `packages/shared/src/presets.ts`.
+3. Register it in `apps/server/src/strategies/index.ts` (`createStrategyRegistry()`). `BotEngine` resolves strategies by `strategyId` and hot-swaps open positions automatically.
+4. Expose its option and parameter inputs in `apps/web/src/components/StrategyRiskForm.tsx`, and add Vitest coverage.
 
 More on trading rules and known limits: [`docs/autotrade-strategy-risk.md`](docs/autotrade-strategy-risk.md).

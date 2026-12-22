@@ -8,9 +8,10 @@ import type {
   StrategyPhase,
   StrategySignal,
   SymbolPair,
+  ThresholdDipParams,
   Ticker,
 } from '@spotdeck/shared';
-import { DEFAULT_STRATEGY_PARAMS, pairToSlash, parsePair } from '@spotdeck/shared';
+import { DEFAULT_THRESHOLD_DIP_PARAMS, pairToSlash, parsePair } from '@spotdeck/shared';
 import type { IStrategy, RestoredPosition, StrategyContext } from '../core/strategy.interface.js';
 import { Decimal, d, dStr } from '../utils/decimal.js';
 import { quoteSpent } from '../utils/order-math.js';
@@ -43,14 +44,16 @@ interface PairState {
 export class ThresholdDipStrategy implements IStrategy {
   readonly id = 'threshold_dip';
   private readonly byPair = new Map<string, PairState>();
-  private params: StrategyParams = DEFAULT_STRATEGY_PARAMS;
+  private params: ThresholdDipParams = DEFAULT_THRESHOLD_DIP_PARAMS;
 
   setParams(params: StrategyParams): void {
-    this.params = params;
+    if ('dipPct' in params) {
+      this.params = params;
+    }
   }
 
   observe(ctx: StrategyContext): void {
-    this.params = ctx.config.strategyParams;
+    this.setParams(ctx.config.strategyParams);
     const mid = d(ctx.ticker.mid);
     if (!mid.isFinite() || mid.lte(0)) {
       return;

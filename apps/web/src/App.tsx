@@ -1,11 +1,11 @@
-import type { SpotDeckWsEvent } from '@spotdeck/shared';
+import type { SpotDeckWsEvent, StrategyPreset } from '@spotdeck/shared';
 import { useCallback, useState } from 'react';
 import { BalancesCard } from './components/BalancesCard';
 import { LiveLogConsole } from './components/LiveLogConsole';
-import { ManualTradePanel } from './components/ManualTradePanel';
+import { MarketConditionCard } from './components/MarketConditionCard';
 import { OrderHistoryTable } from './components/OrderHistoryTable';
 import { PriceChartCard } from './components/PriceChartCard';
-import { StrategyRiskForm } from './components/StrategyRiskForm';
+import { type DraftRequest, StrategyRiskForm } from './components/StrategyRiskForm';
 import { TopStatusBar } from './components/TopStatusBar';
 import { useBalances, useBotState, useStrategyStatus, useTicker } from './hooks/useBotApi';
 import { useBotSocket } from './hooks/useBotSocket';
@@ -14,6 +14,11 @@ export function App() {
   const { data: state } = useBotState();
   const { data: balances } = useBalances();
   const [events, setEvents] = useState<SpotDeckWsEvent[]>([]);
+  const [draftRequest, setDraftRequest] = useState<DraftRequest | null>(null);
+
+  /** The count makes loading the same preset twice a new request. */
+  const requestDraft = (preset: StrategyPreset) =>
+    setDraftRequest((prev) => ({ preset, count: (prev?.count ?? 0) + 1 }));
 
   const onEvent = useCallback((event: SpotDeckWsEvent) => {
     if (event.type === 'LOG' || event.type === 'RISK_REJECTED') {
@@ -35,9 +40,9 @@ export function App() {
           <OrderHistoryTable strategy={strategy} />
         </div>
         <div className="space-y-4">
-          <ManualTradePanel state={state} ticker={liveTicker} balances={balances} />
           <BalancesCard balances={balances} state={state} />
-          <StrategyRiskForm state={state} strategy={strategy} />
+          <MarketConditionCard pair={activePair} config={state?.config} onLoad={requestDraft} />
+          <StrategyRiskForm state={state} strategy={strategy} draftRequest={draftRequest} />
         </div>
       </main>
       <LiveLogConsole events={events} />

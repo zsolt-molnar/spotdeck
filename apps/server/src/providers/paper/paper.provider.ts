@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type {
   Balance,
+  Candle,
   LimitOrderRequest,
   MarketOrderRequest,
   OrderResult,
@@ -18,9 +19,6 @@ const DEFAULT_BALANCES: Balance[] = [
   { currency: 'BTC', available: '0.25', total: '0.25' },
   { currency: 'ETH', available: '2', total: '2' },
 ];
-
-/** Part of the starting wallet before SpotDeck became USD-only. */
-const RETIRED_CURRENCY = 'EUR';
 
 const DEFAULT_BASE_STEP = '0.00000001';
 /** Closed orders kept so a restarted engine can still look up how they ended. */
@@ -73,11 +71,7 @@ export class PaperExchangeProvider implements IExchangeProvider {
         const state = JSON.parse(saved) as Partial<PaperState>;
         if (Array.isArray(state.balances) && Array.isArray(state.orders)) {
           this.orders = new Map(state.orders.map((o) => [o.exchangeOrderId, o]));
-          // An open order may still hold a reservation, so its currency has to stay.
-          const inUse = state.orders.some(
-            (o) => isOpen(o) && parsePair(o.pair).quote === RETIRED_CURRENCY,
-          );
-          this.balances = state.balances.filter((b) => inUse || b.currency !== RETIRED_CURRENCY);
+          this.balances = state.balances;
           restored = true;
         }
       } catch (err) {
@@ -114,6 +108,15 @@ export class PaperExchangeProvider implements IExchangeProvider {
     const ticker = await this.liveTickerSource.getTicker(pair);
     this.fillRestingOrders(ticker);
     return ticker;
+  }
+
+  async getPublicCandles(
+    pair: SymbolPair,
+    intervalMin: number,
+    sinceMs: number,
+    untilMs: number,
+  ): Promise<Candle[]> {
+    return this.liveTickerSource.getPublicCandles(pair, intervalMin, sinceMs, untilMs);
   }
 
   async placeMarketOrder(order: MarketOrderRequest): Promise<OrderResult> {

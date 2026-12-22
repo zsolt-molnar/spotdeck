@@ -11,8 +11,8 @@ The user handles secret values. Never read, print or ask for a key, token, PEM o
 
 ## Stop a bad bot first
 
-1. Stop the engine: UI, or `POST /api/engine/control` with `{"action":"stop"}`. This cancels strategy orders.
-2. It does **not** sell positions or cancel manual orders, and open positions no longer have a stop-loss. Tell the user, and let them decide what to do on the exchange.
+1. Stop the engine: UI, or `POST /api/engine/control` with `{"action":"stop"}`. This cancels working orders.
+2. It does **not** sell positions, and they no longer have a stop-loss. Tell the user, and let them decide whether to press **Close** on each position (`POST /api/positions/close`) or sell on the exchange.
 3. If a key may have leaked, the user revokes it on the exchange **at once**, before anything else.
 
 ## Rotate the Revolut X key
@@ -51,6 +51,6 @@ Rollback needs a known-good commit or tag. If there is none, say so, and do not 
 5. Boot with `DRY_RUN=true` and check it. The user then switches back to live.
 6. Before starting the live engine, compare open orders and balances with the exchange (`ledger-reconciliation`).
 
-If only parameters are wrong, restore the previous values with `POST /api/config` instead of rolling back code. Switching to `manual_only` also removes stop-loss protection.
+If only parameters are wrong, restore the previous values with `POST /api/config` instead of rolling back code.
 
 Finish with what happened, which orders were affected, and a regression test for the cause.

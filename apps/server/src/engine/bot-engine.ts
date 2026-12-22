@@ -1,21 +1,17 @@
-import { randomUUID } from 'node:crypto';
 import type {
   Balance,
   BotState,
   EngineState,
-  LimitOrderBody,
-  LimitOrderRequest,
-  MarketOrderBody,
-  MarketOrderRequest,
   OrderResult,
   PairInfo,
   RuntimeConfig,
   RuntimeConfigBody,
+  StrategyName,
   StrategyStatus,
   Ticker,
   TradingMode,
 } from '@spotdeck/shared';
-import { isTradablePair, pairToSlash, parsePair } from '@spotdeck/shared';
+import { isTradablePair, pairToSlash } from '@spotdeck/shared';
 import type { Env } from '../config/env.js';
 import { hasLiveCredentials } from '../config/env.js';
 import type { IExchangeProvider } from '../core/exchange.interface.js';
@@ -32,6 +28,16 @@ function httpError(statusCode: number, message: string): Error {
   return Object.assign(new Error(message), { statusCode });
 }
 
+function historyLookbackMinutes(config: RuntimeConfig): number {
+  const params = config.strategyParams;
+  if ('lookbackMinutes' in params) {
+    return params.lookbackMinutes;
+  }
+  // Ensure enough history is loaded to cover both breakoutLookbackMinutes and slowEmaTicks warm-up.
+  const emaWarmupMinutes = Math.ceil((params.slowEmaTicks * config.pollIntervalMs) / 60_000) + 5;
+  return Math.max(params.breakoutLookbackMinutes, emaWarmupMinutes);
+}
+
 export class BotEngine {
   private engineState: EngineState = 'stopped';
   private config: RuntimeConfig;
@@ -43,9 +49,9 @@ export class BotEngine {
   private lastBalances: Balance[] = [];
   private readonly risk: RiskManager;
   private readonly orders: WorkingOrderManager;
-  /** The strategy that trades automatically whenever `strategyId` is not `manual_only`. */
-  private readonly autoStrategy: IStrategy;
-  /** Ticks, manual orders and cancels run one at a time through this chain. */
+  private readonly strategies: Map<string, IStrategy>;
+  private activeStrategy: IStrategy;
+  /** Ticks, position closes and cancels run one at a time through this chain. */
   private queue: Promise<unknown> = Promise.resolve();
 
   constructor(
@@ -58,14 +64,11 @@ export class BotEngine {
     this.mode = env.DRY_RUN ? 'dry_run' : 'live';
     this.config = loadRuntimeConfig(db.getRuntimeSettings(), env.DRY_RUN);
     this.risk = new RiskManager(this.config);
-    const auto = [...strategies.values()].find((s) => s.id !== 'manual_only');
-    if (!auto) {
-      throw new Error('No automatic strategy registered');
-    }
-    this.autoStrategy = auto;
+    this.strategies = strategies;
+    this.activeStrategy = this.resolveStrategy(this.config.strategyId);
     this.orders = new WorkingOrderManager({
       provider,
-      strategy: auto,
+      strategy: () => this.activeStrategy,
       risk: this.risk,
       bus,
       db,
@@ -79,19 +82,15 @@ export class BotEngine {
   async initialize(): Promise<void> {
     await this.provider.initialize();
     await this.refreshBalances();
-    this.autoStrategy.setParams?.(this.config.strategyParams);
-    const since = new Date(
-      Date.now() - this.config.strategyParams.lookbackMinutes * 60_000,
-    ).toISOString();
-    for (const pair of this.config.watchPairs) {
-      this.autoStrategy.seedHistory?.(this.db.listTicksSince(pair, since));
-    }
+    this.activeStrategy.setParams?.(this.config.strategyParams);
+    this.seedStrategyHistory(this.activeStrategy, this.config.watchPairs);
     await this.enqueue(() => this.orders.recover());
     this.emitState();
     this.emitStrategyState();
     this.bus.log('info', 'BotEngine initialized', {
       provider: this.provider.id,
       dryRun: this.config.dryRun,
+      strategyId: this.config.strategyId,
     });
     this.scheduleTick(this.config.pollIntervalMs);
   }
@@ -109,7 +108,7 @@ export class BotEngine {
 
   getStrategyStatus(): StrategyStatus {
     return {
-      pairs: this.autoStrategy.getPairStates(),
+      pairs: this.activeStrategy.getPairStates(),
       realizedTodayByQuote: this.orders.realizedToday(),
     };
   }
@@ -168,14 +167,35 @@ export class BotEngine {
       throw httpError(409, 'Paper/live mode is set by DRY_RUN in .env and needs a server restart');
     }
     return this.enqueue(async () => {
-      this.config = mergeConfig(this.config, patch);
-      this.risk.updateConfig(this.config);
-      this.autoStrategy.setParams?.(this.config.strategyParams);
-      this.db.setRuntimeSettings(this.config);
-      if (this.config.strategyId === 'manual_only') {
+      const nextConfig = mergeConfig(this.config, patch);
+      const strategyChanged = nextConfig.strategyId !== this.config.strategyId;
+
+      if (strategyChanged) {
+        const nextStrategy = this.resolveStrategy(nextConfig.strategyId);
+        // Settle/cancel any working orders on the outgoing strategy before transferring positions.
         await this.orders.cancelStrategyOrders();
-        this.warnUnprotected();
+        const openPositions = this.orders.openPositionsForTransfer();
+        this.activeStrategy.reset?.();
+
+        this.config = nextConfig;
+        this.activeStrategy = nextStrategy;
+        this.risk.updateConfig(this.config);
+        this.activeStrategy.setParams?.(this.config.strategyParams);
+
+        const seedPairs = new Set([...this.config.watchPairs, ...this.orders.managedPairs()]);
+        this.seedStrategyHistory(this.activeStrategy, seedPairs);
+        for (const position of openPositions) {
+          this.activeStrategy.restorePosition?.(position);
+        }
+        this.orders.syncPositions();
+        this.db.setRuntimeSettings(this.config);
+      } else {
+        this.config = nextConfig;
+        this.risk.updateConfig(this.config);
+        this.activeStrategy.setParams?.(this.config.strategyParams);
+        this.db.setRuntimeSettings(this.config);
       }
+
       this.emitState();
       this.emitStrategyState();
       this.bus.log('info', 'Runtime config updated', { strategyId: this.config.strategyId });
@@ -187,15 +207,15 @@ export class BotEngine {
     });
   }
 
-  async placeManualOrder(input: MarketOrderBody & { pair: string }): Promise<OrderResult> {
-    return this.placeManual(input, this.manualRequest(input));
-  }
-
-  async placeManualLimitOrder(input: LimitOrderBody & { pair: string }): Promise<OrderResult> {
-    return this.placeManual(input, {
-      ...this.manualRequest(input),
-      limitPrice: input.limitPrice,
-      postOnly: input.postOnly ?? true,
+  /** Sells a whole bot-held position at market. Works in every engine state. */
+  async closePosition(pair: string, confirmLiveTrading = false): Promise<OrderResult> {
+    this.assertLiveConfirmed(confirmLiveTrading);
+    return this.enqueue(async () => {
+      try {
+        return await this.orders.closePosition(pair, () => this.fetchTickerUnlocked(pair));
+      } finally {
+        this.emitStrategyState();
+      }
     });
   }
 
@@ -220,31 +240,24 @@ export class BotEngine {
     });
   }
 
+  private resolveStrategy(strategyId: StrategyName): IStrategy {
+    const found = this.strategies.get(strategyId);
+    if (!found) {
+      throw httpError(400, `Unknown strategy: ${strategyId}`);
+    }
+    return found;
+  }
+
+  private seedStrategyHistory(strategy: IStrategy, pairs: Iterable<string>): void {
+    const since = new Date(Date.now() - historyLookbackMinutes(this.config) * 60_000).toISOString();
+    for (const pair of pairs) {
+      strategy.seedHistory?.(this.db.listTicksSince(pair, since));
+    }
+  }
+
   /** Internal unlocked helper so queued tasks never re-enter `this.enqueue` and deadlock. */
   private fetchTickerUnlocked(pair: string): Promise<Ticker> {
     return this.provider.getTicker(pairToSlash(pair));
-  }
-
-  private manualRequest(input: MarketOrderBody & { pair: string }): MarketOrderRequest {
-    return {
-      clientOrderId: randomUUID(),
-      pair: parsePair(input.pair),
-      side: input.side,
-      amountType: input.amountType,
-      amount: input.amount,
-      triggerSource: 'manual_ui',
-    };
-  }
-
-  private async placeManual(
-    input: { confirmLiveTrading?: boolean },
-    order: MarketOrderRequest | LimitOrderRequest,
-  ): Promise<OrderResult> {
-    this.assertLiveConfirmed(input.confirmLiveTrading);
-    return this.enqueue(async () => {
-      const ticker = await this.fetchTickerUnlocked(pairToSlash(order.pair));
-      return this.orders.placeManual(order, ticker);
-    });
   }
 
   private assertLiveConfirmed(confirmed = false): void {
@@ -260,7 +273,7 @@ export class BotEngine {
   }
 
   private isAutoTrading(): boolean {
-    return this.engineState === 'running' && this.config.strategyId !== 'manual_only';
+    return this.engineState === 'running';
   }
 
   /** The state changes at once, so a tick in progress places nothing more. */
@@ -289,7 +302,7 @@ export class BotEngine {
     return run;
   }
 
-  /** Keeps running while stopped too, so resting manual orders are still tracked. */
+  /** Keeps running while stopped too, so unconfirmed cancels and closes are still settled. */
   private scheduleTick(delayMs: number): void {
     this.clearTimer();
     if (this.closed) {
@@ -313,7 +326,8 @@ export class BotEngine {
         await this.tradingTick();
       } else if (this.orders.hasUnfinishedOrders()) {
         await this.orders.cancelStrategyOrders();
-        await this.orders.reconcileManualOrders();
+        await this.orders.cancelLegacyOrders();
+        this.emitStrategyState();
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -327,7 +341,7 @@ export class BotEngine {
   private async tradingTick(): Promise<void> {
     const { watchPairs, activePair } = this.config;
     const managed = this.orders.managedPairs();
-    const universe = new Set([...managed, ...watchPairs, activePair, ...this.orders.manualPairs()]);
+    const universe = new Set([...managed, ...watchPairs, activePair]);
     const fresh = new Map<string, Ticker>();
     for (const pair of universe) {
       try {
@@ -343,7 +357,6 @@ export class BotEngine {
       }
     }
     await this.refreshBalances();
-    await this.orders.reconcileManualOrders();
 
     // Pairs with open positions come first, so stops are not delayed by new entries.
     for (const pair of new Set([...managed, ...watchPairs])) {
@@ -359,6 +372,8 @@ export class BotEngine {
         this.bus.log('error', `${pair}: ${message}`);
       }
     }
+    // Last, so a slow cancel cannot delay a stop.
+    await this.orders.cancelLegacyOrders();
     this.emitStrategyState();
   }
 

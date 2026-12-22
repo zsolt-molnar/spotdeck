@@ -2,13 +2,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  DEFAULT_BEAR_CAPITULATION_PARAMS,
+  DEFAULT_BULL_MOMENTUM_PARAMS,
   DEFAULT_RUNTIME_CONFIG,
   runtimeConfigBodySchema,
   strategyParamsSchema,
 } from '@spotdeck/shared';
 import { afterEach, describe, expect, it } from 'vitest';
 import { openDb } from '../src/db/sqlite.js';
-import { loadRuntimeConfig } from '../src/engine/runtime-config.js';
+import { loadRuntimeConfig, mergeConfig } from '../src/engine/runtime-config.js';
 
 const EXPECTED_DEFAULTS = {
   dryRun: true,
@@ -21,7 +23,6 @@ const EXPECTED_DEFAULTS = {
   cooldownSeconds: 60,
   maxSpreadPct: '0.25',
   pollIntervalMs: 5000,
-  preventDuplicateBaseAsset: true,
   strategyParams: {
     executionMode: 'maker_prefer',
     lookbackMinutes: 60,
@@ -100,19 +101,52 @@ describe('saved settings', () => {
     });
   });
 
-  it('drops saved pairs that are not quoted in USD and keeps the rest', () => {
-    const saved = {
-      activePair: 'ETH/EUR',
-      watchPairs: ['LINK/USD', 'BTC/EUR'],
-      cooldownSeconds: 45,
-    };
-    expect(loadRuntimeConfig(saved, true)).toMatchObject({
-      activePair: 'BTC/USD',
-      watchPairs: ['LINK/USD'],
-      cooldownSeconds: 45,
+  it('loads a saved manual_only config as threshold_dip and keeps the other settings', () => {
+    const saved = { strategyId: 'manual_only', watchPairs: ['ETH/USD'], maxOrderQuoteSize: '25' };
+    const dip = { ...EXPECTED_DEFAULTS.strategyParams, dipPct: '3', stopLossPct: '4' };
+    expect(loadRuntimeConfig({ ...saved, strategyParams: dip }, true)).toMatchObject({
+      ...saved,
+      strategyId: 'threshold_dip',
+      strategyParams: dip,
     });
-    expect(loadRuntimeConfig({ watchPairs: ['BTC/EUR'] }, true).watchPairs).toEqual(
-      EXPECTED_DEFAULTS.watchPairs,
+    const other = { ...saved, strategyParams: DEFAULT_BULL_MOMENTUM_PARAMS };
+    expect(loadRuntimeConfig(other, true)).toMatchObject({
+      ...saved,
+      strategyId: 'threshold_dip',
+      strategyParams: EXPECTED_DEFAULTS.strategyParams,
+    });
+  });
+
+  it('switches strategyParams schema cleanly across threshold_dip, bull_momentum, and bear_capitulation', () => {
+    const bull = mergeConfig(DEFAULT_RUNTIME_CONFIG, {
+      strategyId: 'bull_momentum',
+      strategyParams: { fastEmaTicks: 10, slowEmaTicks: 30 },
+    });
+    expect(bull.strategyId).toBe('bull_momentum');
+    expect(bull.strategyParams).toEqual({
+      ...DEFAULT_BULL_MOMENTUM_PARAMS,
+      fastEmaTicks: 10,
+      slowEmaTicks: 30,
+    });
+
+    const bear = mergeConfig(bull, { strategyId: 'bear_capitulation' });
+    expect(bear.strategyId).toBe('bear_capitulation');
+    expect(bear.strategyParams).toEqual(DEFAULT_BEAR_CAPITULATION_PARAMS);
+
+    // Saved bear_capitulation with maxHoldMinutes: 0 is clamped to default instead of discarding settings.
+    const loadedBear = loadRuntimeConfig(
+      {
+        strategyId: 'bear_capitulation',
+        cooldownSeconds: 90,
+        strategyParams: { flushDropPct: '3.5', maxHoldMinutes: 0 },
+      },
+      true,
     );
+    expect(loadedBear.strategyId).toBe('bear_capitulation');
+    expect(loadedBear.cooldownSeconds).toBe(90);
+    expect(loadedBear.strategyParams).toMatchObject({
+      flushDropPct: '3.5',
+      maxHoldMinutes: DEFAULT_BEAR_CAPITULATION_PARAMS.maxHoldMinutes,
+    });
   });
 });

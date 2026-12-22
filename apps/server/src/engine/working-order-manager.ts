@@ -13,7 +13,7 @@ import type {
 import { pairToSlash, parsePair } from '@spotdeck/shared';
 import { ExchangeError } from '../core/exchange.error.js';
 import type { IExchangeProvider } from '../core/exchange.interface.js';
-import type { IStrategy } from '../core/strategy.interface.js';
+import type { IStrategy, RestoredPosition } from '../core/strategy.interface.js';
 import type { SpotDeckDb } from '../db/sqlite.js';
 import { exitLevels } from '../strategies/exit-levels.js';
 import { d, dStr } from '../utils/decimal.js';
@@ -43,6 +43,7 @@ interface Position {
   entryFillPrice: string;
   baseAmount: string;
   entryQuoteSpent: string;
+  trailingPeak?: string;
   openedAt: string;
 }
 
@@ -54,7 +55,7 @@ export interface BalanceSnapshot {
 
 export interface WorkingOrderDeps {
   provider: IExchangeProvider;
-  strategy: IStrategy;
+  strategy: () => IStrategy;
   risk: RiskManager;
   bus: EventBus;
   db: SpotDeckDb;
@@ -63,6 +64,13 @@ export interface WorkingOrderDeps {
   /** False once the engine is paused or stopped, including in the middle of a tick. */
   canTrade: () => boolean;
   refreshBalances: () => Promise<BalanceSnapshot>;
+}
+
+/** Strategies retry failures by themselves; a user close turns them into an HTTP error. */
+type SubmitResult = { order: OrderResult } | { statusCode: number; message: string };
+
+function httpError(statusCode: number, message: string): Error {
+  return Object.assign(new Error(message), { statusCode });
 }
 
 function isClosed(order: OrderResult): boolean {
@@ -92,7 +100,8 @@ function startOfDay(now: number): string {
  */
 export class WorkingOrderManager {
   private readonly working = new Map<string, WorkingOrder>();
-  private readonly manual = new Map<string, WorkingOrder>();
+  /** Unfinished orders from before manual trading was removed. They are only ever cancelled. */
+  private readonly legacy = new Map<string, WorkingOrder>();
   private readonly positions = new Map<string, Position>();
   private readonly exitChases = new Map<string, number>();
   private readonly lastRejection = new Map<string, { key: string; at: number }>();
@@ -104,16 +113,38 @@ export class WorkingOrderManager {
     return [...new Set([...this.positions.keys(), ...this.working.keys()])];
   }
 
-  manualPairs(): string[] {
-    return [...new Set([...this.manual.values()].map((w) => w.order.pair))];
-  }
-
   hasUnfinishedOrders(): boolean {
-    return this.working.size > 0 || this.manual.size > 0;
+    return this.working.size > 0 || this.legacy.size > 0;
   }
 
   positionCount(): number {
     return this.positions.size;
+  }
+
+  /** Snapshots open positions (with latest trailing peaks) for hot-swapping to another strategy. */
+  openPositionsForTransfer(): RestoredPosition[] {
+    const snapshots = this.deps.strategy().getPairStates();
+    const out: RestoredPosition[] = [];
+    for (const [pair, pos] of this.positions) {
+      const trailingPeak = snapshots[pair]?.trailingPeak ?? pos.trailingPeak;
+      pos.trailingPeak = trailingPeak;
+      out.push({
+        pair,
+        entryFillPrice: pos.entryFillPrice,
+        baseAmount: pos.baseAmount,
+        entryQuoteSpent: pos.entryQuoteSpent,
+        trailingPeak,
+        openedAt: pos.openedAt,
+      });
+    }
+    return out;
+  }
+
+  /** Persists all tracked positions after a strategy hot-swap. */
+  syncPositions(): void {
+    for (const pair of this.managedPairs()) {
+      this.persist(pair);
+    }
   }
 
   realizedToday(now = Date.now()): Record<string, string> {
@@ -126,7 +157,8 @@ export class WorkingOrderManager {
 
   /** Reloads holdings and settles orders left over from the previous run. */
   async recover(): Promise<void> {
-    const { db, mode, strategy } = this.deps;
+    const { db, mode } = this.deps;
+    const strategy = this.deps.strategy();
     const unfinished = new Map(db.listUnfinishedOrders(mode).map((o) => [o.clientOrderId, o]));
     for (const p of db.listPositions(mode)) {
       if (p.baseAmount && p.entryFillPrice && p.entryQuoteSpent) {
@@ -134,10 +166,11 @@ export class WorkingOrderManager {
           entryFillPrice: p.entryFillPrice,
           baseAmount: p.baseAmount,
           entryQuoteSpent: p.entryQuoteSpent,
+          trailingPeak: p.trailingPeak,
           openedAt: p.openedAt,
         };
         this.positions.set(p.pair, position);
-        strategy.restorePosition?.({ pair: p.pair, trailingPeak: p.trailingPeak, ...position });
+        strategy.restorePosition?.({ pair: p.pair, ...position });
       }
       if (p.workingClientOrderId) {
         const order: OrderResult =
@@ -163,22 +196,23 @@ export class WorkingOrderManager {
           this.working.set(order.pair, this.track(order));
         }
       } else {
-        this.manual.set(order.clientOrderId, this.track(order));
+        this.legacy.set(order.clientOrderId, this.track(order));
       }
     }
     if (this.positions.size > 0 || this.hasUnfinishedOrders()) {
       this.deps.bus.log('info', 'Restored positions and orders', {
         positions: this.positions.size,
-        orders: this.working.size + this.manual.size,
+        orders: this.working.size + this.legacy.size,
       });
     }
     await this.cancelStrategyOrders();
-    await this.reconcileManualOrders();
+    await this.cancelLegacyOrders();
   }
 
   /** One tick for one pair: settle the working order, enforce stops, then ask the strategy. */
   async processPair(ticker: Ticker, allowEntries: boolean, now: number): Promise<void> {
-    const { strategy, config } = this.deps;
+    const strategy = this.deps.strategy();
+    const { config } = this.deps;
     const pair = ticker.pair;
     const ctx = { ticker, config: config(), now };
     strategy.observe?.(ctx);
@@ -210,51 +244,64 @@ export class WorkingOrderManager {
     }
   }
 
-  async reconcileManualOrders(): Promise<void> {
-    for (const working of [...this.manual.values()]) {
-      const fresh = await this.poll(working);
-      if (fresh) {
-        await this.applyManual(working, fresh);
-      }
+  /** Cancels leftover manual orders. Failures stay tracked and are retried by the engine loop. */
+  async cancelLegacyOrders(): Promise<void> {
+    for (const working of [...this.legacy.values()]) {
+      const closed = await this.cancelAndSettle(working);
+      this.deps.bus.log(
+        closed ? 'info' : 'error',
+        closed
+          ? `${working.order.pair}: leftover manual order is ${working.order.status}`
+          : `${working.order.pair}: leftover manual order not confirmed closed; retrying`,
+      );
     }
   }
 
-  async placeManual(order: OrderRequest, ticker: Ticker): Promise<OrderResult> {
-    const { risk, refreshBalances } = this.deps;
-    const pair = pairToSlash(order.pair);
-    const { balances } = await refreshBalances();
-    const checked = risk.check(order, ticker, balances, {
-      realizedTodayByQuote: this.realizedToday(),
-      pairInfo: await this.pairInfo(pair),
-    });
-    if (!checked.approved) {
-      this.emitRejection(order, checked.reasons);
-      throw Object.assign(new Error(`Risk rejected: ${checked.reasons.join('; ')}`), {
-        statusCode: 422,
-      });
+  /**
+   * Sells a whole position at market because the user asked for it. A working order is confirmed
+   * closed first, so the same coins are never sold twice.
+   */
+  async closePosition(pair: string, fetchTicker: () => Promise<Ticker>): Promise<OrderResult> {
+    const working = this.working.get(pair);
+    if (working && !(await this.cancelAndSettle(working))) {
+      throw httpError(409, `${pair}: the working order is not confirmed closed yet; try again`);
     }
-
-    const working = this.track(this.unsentOrder(checked.order));
-    let result: OrderResult;
-    try {
-      result = await this.send(checked.order);
-    } catch (err) {
-      if (err instanceof ExchangeError && err.outcomeUnknown) {
-        risk.recordOrder(pair, order.side, order.triggerSource);
-        this.manual.set(order.clientOrderId, working);
-        this.record(working.order);
+    const position = this.positions.get(pair);
+    if (!position) {
+      if (working?.order.side === 'sell' && d(working.order.executedBaseAmount ?? '0').gt(0)) {
+        return working.order;
       }
-      throw err;
+      throw httpError(404, `No open position on ${pair}`);
     }
-    risk.recordOrder(pair, order.side, order.triggerSource);
-    this.manual.set(order.clientOrderId, working);
-    await this.applyManual(working, result, true);
-    return working.order;
+    const ticker = await fetchTicker();
+    const result = await this.submitSignal(
+      {
+        clientOrderId: randomUUID(),
+        pair: parsePair(pair),
+        side: 'sell',
+        amountType: 'base',
+        amount: position.baseAmount,
+        triggerSource: 'strategy',
+        urgency: 'immediate_market',
+        reason: 'user_close',
+      },
+      ticker,
+      Date.now(),
+      true,
+    );
+    if (!('order' in result)) {
+      throw httpError(result.statusCode, result.message);
+    }
+    const { order } = result;
+    if (order.status === 'rejected') {
+      throw httpError(502, `Sell rejected: ${order.rejectReason ?? 'no reason given'}`);
+    }
+    return order;
   }
 
-  /** Cancels a working strategy or manual order. Returns its final state, or null if unknown. */
+  /** Cancels an open order. Returns its final state, or null if unknown. */
   async cancelById(exchangeOrderId: string): Promise<OrderResult | null> {
-    const working = [...this.working.values(), ...this.manual.values()].find(
+    const working = [...this.working.values(), ...this.legacy.values()].find(
       (w) => w.order.exchangeOrderId === exchangeOrderId,
     );
     if (!working || !exchangeOrderId) {
@@ -266,7 +313,8 @@ export class WorkingOrderManager {
 
   /** Forgets all holdings and orders. Only for a paper wallet reset. */
   reset(): void {
-    const { db, mode, strategy } = this.deps;
+    const { db, mode } = this.deps;
+    const strategy = this.deps.strategy();
     for (const order of db.listUnfinishedOrders(mode)) {
       this.record({ ...order, status: 'cancelled', updatedAt: new Date().toISOString() });
     }
@@ -274,7 +322,7 @@ export class WorkingOrderManager {
       db.deletePosition(mode, pair);
     }
     this.working.clear();
-    this.manual.clear();
+    this.legacy.clear();
     this.positions.clear();
     this.exitChases.clear();
     strategy.reset?.();
@@ -361,8 +409,15 @@ export class WorkingOrderManager {
       : signal;
   }
 
-  private async submitSignal(signal: StrategySignal, ticker: Ticker, now: number): Promise<void> {
-    const { risk, strategy, bus, refreshBalances, canTrade } = this.deps;
+  /** `userRequested` also sends while the engine is paused or stopped. */
+  private async submitSignal(
+    signal: StrategySignal,
+    ticker: Ticker,
+    now: number,
+    userRequested = false,
+  ): Promise<SubmitResult> {
+    const { risk, bus, refreshBalances, canTrade } = this.deps;
+    const strategy = this.deps.strategy();
     const pair = ticker.pair;
     const { balances, fresh } = await refreshBalances();
     const info = await this.pairInfo(pair);
@@ -391,20 +446,18 @@ export class WorkingOrderManager {
       this.exitChases.delete(pair);
       strategy.onPositionClosed?.(signal.pair);
       this.persist(pair);
-      bus.log('warn', `${pair}: position closed, the balance left is too small to sell`);
-      return;
+      const message = `${pair}: position closed, the balance left is too small to sell`;
+      bus.log('warn', message);
+      return { statusCode: 409, message };
     }
     if (!checked.approved) {
       this.emitRejection(order, checked.reasons, now);
-      await strategy.onOrderCancelledOrRejected(
-        signal.pair,
-        signal.side,
-        checked.reasons.join('; '),
-      );
-      return;
+      const reasons = checked.reasons.join('; ');
+      await strategy.onOrderCancelledOrRejected(signal.pair, signal.side, reasons);
+      return { statusCode: 422, message: `Risk rejected: ${reasons}` };
     }
-    if (!canTrade()) {
-      return;
+    if (!userRequested && !canTrade()) {
+      return { statusCode: 409, message: 'The engine is not running' };
     }
 
     // Saved before sending, so a crash in between can still find the order.
@@ -417,22 +470,24 @@ export class WorkingOrderManager {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       if (err instanceof ExchangeError && err.outcomeUnknown) {
-        risk.recordOrder(pair, signal.side, 'strategy', now);
+        risk.recordOrder(pair, signal.side, now);
         this.record(working.order);
         await strategy.onOrderPlaced?.(working.order);
-        bus.log('error', `${pair}: order outcome unknown, checking with the exchange`);
-        return;
+        const unknown = `${pair}: order outcome unknown, checking with the exchange`;
+        bus.log('error', unknown);
+        return { statusCode: 504, message: unknown };
       }
       this.working.delete(pair);
       this.persist(pair);
       await strategy.onOrderCancelledOrRejected(signal.pair, signal.side, message);
-      bus.log('warn', `Strategy order skipped on ${pair}: ${message}`);
-      return;
+      bus.log('warn', `Order skipped on ${pair}: ${message}`);
+      return { statusCode: 502, message };
     }
     if (result.status !== 'rejected') {
-      risk.recordOrder(pair, signal.side, 'strategy', now);
+      risk.recordOrder(pair, signal.side, now);
     }
     await this.applyStrategy(working, result, true);
+    return { order: working.order };
   }
 
   /** Best price that still rests: one tick inside the spread, or joining the best level. */
@@ -488,7 +543,7 @@ export class WorkingOrderManager {
   /** Returns true once the order is confirmed closed and booked. */
   private async cancelAndSettle(working: WorkingOrder): Promise<boolean> {
     const { provider } = this.deps;
-    const isManual = this.manual.has(working.order.clientOrderId);
+    const isLegacy = this.legacy.has(working.order.clientOrderId);
     let cancelled = false;
     for (let attempt = 0; attempt < CANCEL_CONFIRM_ATTEMPTS; attempt++) {
       if (attempt > 0) {
@@ -508,7 +563,7 @@ export class WorkingOrderManager {
       if (!fresh) {
         continue;
       }
-      await (isManual ? this.applyManual(working, fresh) : this.applyStrategy(working, fresh));
+      await (isLegacy ? this.applyLegacy(working, fresh) : this.applyStrategy(working, fresh));
       if (isClosed(working.order)) {
         return true;
       }
@@ -540,23 +595,18 @@ export class WorkingOrderManager {
     );
   }
 
-  private async applyManual(
-    working: WorkingOrder,
-    fresh: OrderResult,
-    isNew = false,
-  ): Promise<void> {
-    if (!this.merge(working, fresh) && !isNew) {
-      return;
-    }
+  private async applyLegacy(working: WorkingOrder, fresh: OrderResult): Promise<void> {
+    const changed = this.merge(working, fresh);
     const { order } = working;
-    this.record(order);
-    if (isClosed(order)) {
-      this.manual.delete(order.clientOrderId);
-      if (order.side === 'sell') {
-        this.deps.risk.releaseSellLock(order.pair, 'manual_ui');
-      }
+    if (changed) {
+      this.record(order);
     }
-    await this.deps.refreshBalances();
+    if (isClosed(order)) {
+      this.legacy.delete(order.clientOrderId);
+    }
+    if (changed) {
+      await this.deps.refreshBalances();
+    }
   }
 
   private async applyStrategy(
@@ -571,7 +621,7 @@ export class WorkingOrderManager {
       return;
     }
     if (isNew) {
-      await this.deps.strategy.onOrderPlaced?.(order);
+      await this.deps.strategy().onOrderPlaced?.(order);
     }
     if (changed || isNew) {
       this.record(order);
@@ -582,7 +632,8 @@ export class WorkingOrderManager {
 
   /** Books a closed strategy order and tells the strategy what really happened. */
   private async settle(working: WorkingOrder): Promise<void> {
-    const { strategy, risk, db, bus, refreshBalances } = this.deps;
+    const { risk, db, bus, refreshBalances } = this.deps;
+    const strategy = this.deps.strategy();
     const { order } = working;
     const { pair } = order;
     const symbol = parsePair(pair);
@@ -619,7 +670,7 @@ export class WorkingOrderManager {
         notify = () => strategy.onOrderCancelledOrRejected(symbol, 'buy', reason);
       }
     } else {
-      risk.releaseSellLock(pair, 'strategy');
+      risk.releaseSellLock(pair);
       const held = this.positions.get(pair);
       const remaining = d(held?.baseAmount ?? '0').minus(executed);
       if (held && executed.gt(0)) {
@@ -684,7 +735,8 @@ export class WorkingOrderManager {
   }
 
   private persist(pair: string): void {
-    const { db, mode, strategy } = this.deps;
+    const { db, mode } = this.deps;
+    const strategy = this.deps.strategy();
     const position = this.positions.get(pair);
     const working = this.working.get(pair)?.order;
     if (!position && !working) {
@@ -692,14 +744,20 @@ export class WorkingOrderManager {
       return;
     }
     const snapshot = strategy.getPairStates()[pair];
+    if (position && snapshot) {
+      position.trailingPeak = snapshot.trailingPeak;
+    }
+    const trailingPeak = snapshot?.trailingPeak ?? position?.trailingPeak;
     const workingPhase = working?.side === 'buy' ? 'WORKING_BUY' : 'WORKING_SELL';
     db.savePosition({
       mode,
       pair,
       baseAsset: parsePair(pair).base,
       ...position,
-      trailingPeak: snapshot?.trailingPeak,
-      phase: working ? workingPhase : (snapshot?.phase ?? 'HOLDING'),
+      trailingPeak,
+      phase: working
+        ? workingPhase
+        : (snapshot?.phase ?? (trailingPeak ? 'TRAILING_EXIT' : 'HOLDING')),
       workingOrderId: working?.exchangeOrderId || undefined,
       workingClientOrderId: working?.clientOrderId,
       openedAt: position?.openedAt ?? working?.createdAt ?? new Date().toISOString(),
@@ -709,14 +767,12 @@ export class WorkingOrderManager {
   private emitRejection(order: OrderRequest, reasons: string[], now = Date.now()): void {
     const pair = pairToSlash(order.pair);
     // A blocked signal repeats every tick; report it again only when the cause changes.
-    if (order.triggerSource === 'strategy') {
-      const key = `${order.side}:${reasons.join(';').replace(/[\d.]+/g, '#')}`;
-      const last = this.lastRejection.get(pair);
-      if (last?.key === key && now - last.at < REPEATED_REJECTION_MS) {
-        return;
-      }
-      this.lastRejection.set(pair, { key, at: now });
+    const key = `${order.side}:${reasons.join(';').replace(/[\d.]+/g, '#')}`;
+    const last = this.lastRejection.get(pair);
+    if (last?.key === key && now - last.at < REPEATED_REJECTION_MS) {
+      return;
     }
+    this.lastRejection.set(pair, { key, at: now });
     this.deps.bus.emit({
       type: 'RISK_REJECTED',
       payload: { reasons, clientOrderId: order.clientOrderId, pair, side: order.side },
