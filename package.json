@@ -1,0 +1,36 @@
+{
+  "name": "spotdeck",
+  "private": true,
+  "type": "module",
+  "workspaces": ["packages/*", "apps/*"],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "ai:sync": "node scripts/ai-sync.mjs",
+    "ai:check": "node scripts/ai-sync.mjs --check",
+    "postinstall": "npm run ai:sync",
+    "prepare": "husky",
+    "format": "biome check --write .",
+    "check": "biome check .",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "dev:server": "npm run dev --workspace=@spotdeck/server",
+    "dev:web": "npm run dev --workspace=@spotdeck/web",
+    "dev": "npm run dev:server & npm run dev:web",
+    "start": "npm run start --workspace=@spotdeck/server",
+    "build": "npm run build --workspaces --if-present",
+    "generate-keys": "npm run generate-keys --workspace=@spotdeck/server",
+    "quant:report": "npm --workspace=@spotdeck/server run quant:report --"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^1.9.4",
+    "husky": "^9.1.7",
+    "lint-staged": "^15.4.3",
+    "typescript": "^5.8.2"
+  },
+  "lint-staged": {
+    "*.{ts,tsx,js,jsx,json,css}": ["biome check --write --no-errors-on-unmatched"],
+    ".ai/**": ["npm run ai:check"]
+  }
+}

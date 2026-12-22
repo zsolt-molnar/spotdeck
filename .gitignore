@@ -1,0 +1,17 @@
+node_modules/
+dist/
+build/
+data/
+*.sqlite
+*.sqlite-*
+.env
+.env.*
+!.env.example
+*.pem
+!*.pem.example
+secrets/*
+!secrets/*.example
+.DS_Store
+coverage/
+*.log
+.turbo/

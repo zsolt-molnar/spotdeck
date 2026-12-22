@@ -1,0 +1,4 @@
+#!/usr/bin/env sh
+npm run ai:sync
+npx lint-staged
+npm run typecheck

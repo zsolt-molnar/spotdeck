@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "hooks": {
+    "afterFileEdit": [
+      {
+        "command": "./.ai/hooks/format-after-edit.sh"
+      }
+    ],
+    "beforeReadFile": [
+      {
+        "command": "./.ai/hooks/protect-secrets.sh"
+      }
+    ],
+    "beforeShellExecution": [
+      {
+        "command": "./.ai/hooks/protect-secrets.sh"
+      }
+    ]
+  }
+}

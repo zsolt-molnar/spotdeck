@@ -1,0 +1,30 @@
+{
+  "format-on-edit": {
+    "PostToolUse": [
+      {
+        "matcher": "write_to_file|replace_file_content|multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "../.ai/hooks/format-after-edit.sh",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  },
+  "protect-secrets": {
+    "PreToolUse": [
+      {
+        "matcher": "read_file|run_command|execute_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "../.ai/hooks/protect-secrets.sh",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

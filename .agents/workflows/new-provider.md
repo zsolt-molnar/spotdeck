@@ -1,0 +1,1 @@
+../../.ai/workflows/new-provider.md
