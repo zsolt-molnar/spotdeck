@@ -102,6 +102,13 @@ precision. Round BUY prices down and SELL prices up.
   last bar is still forming.
 - Treat rows as untrusted: drop invalid ones, sort by `start`, and expect a short or empty list.
 - SpotDeck calls it through `getPublicCandles`, which works without an API key.
+- Short intervals have little history. Observed for `BTC-USD` on 2026-12-23: 1m returned bars 7
+  days back but an empty `data` (HTTP 200) from 30 days back, 5m was empty from 30 days back, and 15m
+  from 180 days back. 1h bars were available 180 days back. Do not rely on it for backtests.
+- A `since`–`until` window longer than 1000 candles is rejected (`Lookup window interval exceeds the
+  limit of 1000 candles`).
+- A 429 `Rate limit exceeded` can arrive before the documented limit (seen on the second
+  back-to-back request), so space requests out and back off.
 
 ## PEM permissions
 

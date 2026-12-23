@@ -21,6 +21,7 @@ const OPS_SKILLS = [
   'daily-gate',
   'exchange-adapter-scaffolder',
   'strategy-backtester',
+  'quant-backtest',
   'risk-policy-builder',
   'api-ws-contract-sync',
   'ui-terminal-components',

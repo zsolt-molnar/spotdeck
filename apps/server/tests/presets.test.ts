@@ -10,32 +10,25 @@ import {
 import { describe, expect, it } from 'vitest';
 import { d } from '../src/utils/decimal.js';
 
-/** Strict lower bound (`takeProfitPct - trailDropPct > 0.38%`) for worst-case taker + spread friction. */
-const MIN_FRICTION_PCT = '0.38';
-
 describe('strategy presets', () => {
-  it('groups the seven presets by strategy in display order', () => {
-    expect(STRATEGY_PRESETS_BY_STRATEGY.threshold_dip.map((p) => p.id)).toEqual([
-      'smoke_test',
-      'choppy_range',
-      'balanced_24h',
+  it('groups the five presets by strategy in display order', () => {
+    expect(STRATEGY_PRESETS_BY_STRATEGY.daily_trend_breakout.map((p) => p.id)).toEqual([
+      'standard_20d',
+      'slow_40d',
     ]);
-    expect(STRATEGY_PRESETS_BY_STRATEGY.bull_momentum.map((p) => p.id)).toEqual([
-      'bull_breakout',
-      'bull_pullback',
+    expect(STRATEGY_PRESETS_BY_STRATEGY.daily_ma_trend.map((p) => p.id)).toEqual([
+      'ema_20_50',
+      'sma_50_filter',
     ]);
-    expect(STRATEGY_PRESETS_BY_STRATEGY.bear_capitulation.map((p) => p.id)).toEqual([
-      'deep_flush',
-      'defensive_bounce',
-    ]);
-    expect(STRATEGY_PRESETS).toHaveLength(7);
+    expect(STRATEGY_PRESETS_BY_STRATEGY.swing_pullback.map((p) => p.id)).toEqual(['deep_swing_4h']);
+    expect(STRATEGY_PRESETS).toHaveLength(5);
   });
 
   it('defines a valid default preset for each strategy', () => {
     for (const strategy of [
-      'threshold_dip',
-      'bull_momentum',
-      'bear_capitulation',
+      'daily_trend_breakout',
+      'daily_ma_trend',
+      'swing_pullback',
     ] as StrategyName[]) {
       const def = DEFAULT_PRESET_BY_STRATEGY[strategy];
       expect(def.strategyId).toBe(strategy);
@@ -69,23 +62,13 @@ describe('strategy presets', () => {
         executionMode: 'maker_prefer',
         estimatedTakerFeeBps: '9',
       });
-      if (preset.strategyId === 'bear_capitulation') {
-        expect(preset.strategyParams.maxHoldMinutes).toBeGreaterThanOrEqual(1);
+      if (preset.strategyId === 'swing_pullback') {
+        // Positive reward:risk asymmetry (> 1.5x).
+        const rr = d(preset.strategyParams.targetAtrMultiple).div(
+          preset.strategyParams.stopAtrMultiple,
+        );
+        expect(rr.gt('1.5'), `${rr} must exceed 1.5x`).toBe(true);
       }
-    },
-  );
-
-  it.each(STRATEGY_PRESETS)(
-    '$id strictly clears > 0.38% and worst-case taker fees + spread after trail',
-    (preset) => {
-      const { takeProfitPct, trailDropPct, estimatedTakerFeeBps } = preset.strategyParams;
-      const margin = d(takeProfitPct).minus(trailDropPct);
-      const friction = d(estimatedTakerFeeBps).mul(2).div(100).plus(preset.maxSpreadPct);
-      expect(margin.gt(friction), `${margin} must be above ${friction}`).toBe(true);
-      expect(
-        margin.gt(MIN_FRICTION_PCT),
-        `${margin} must be strictly above ${MIN_FRICTION_PCT}`,
-      ).toBe(true);
     },
   );
 });

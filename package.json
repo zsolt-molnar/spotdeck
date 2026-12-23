@@ -21,7 +21,9 @@
     "start": "npm run start --workspace=@spotdeck/server",
     "build": "npm run build --workspaces --if-present",
     "generate-keys": "npm run generate-keys --workspace=@spotdeck/server",
-    "quant:report": "npm --workspace=@spotdeck/server run quant:report --"
+    "quant:report": "npm --workspace=@spotdeck/server run quant:report --",
+    "backtest": "npm --workspace=@spotdeck/server run backtest --",
+    "backtest:fetch": "npm --workspace=@spotdeck/server run backtest:fetch --"
   },
   "devDependencies": {
     "@biomejs/biome": "^1.9.4",

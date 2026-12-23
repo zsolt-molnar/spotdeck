@@ -1,6 +1,7 @@
 import type {
   Balance,
   BotState,
+  CandleTimeframe,
   EngineState,
   OrderResult,
   PairInfo,
@@ -19,6 +20,7 @@ import type { IStrategy } from '../core/strategy.interface.js';
 import type { SpotDeckDb } from '../db/sqlite.js';
 import { PaperExchangeProvider } from '../providers/paper/paper.provider.js';
 import { logger } from '../utils/logger.js';
+import { CandleFeedService } from './candle-feed.service.js';
 import type { EventBus } from './event-bus.js';
 import { RiskManager } from './risk-manager.js';
 import { configWarnings, loadRuntimeConfig, mergeConfig } from './runtime-config.js';
@@ -28,15 +30,7 @@ function httpError(statusCode: number, message: string): Error {
   return Object.assign(new Error(message), { statusCode });
 }
 
-function historyLookbackMinutes(config: RuntimeConfig): number {
-  const params = config.strategyParams;
-  if ('lookbackMinutes' in params) {
-    return params.lookbackMinutes;
-  }
-  // Ensure enough history is loaded to cover both breakoutLookbackMinutes and slowEmaTicks warm-up.
-  const emaWarmupMinutes = Math.ceil((params.slowEmaTicks * config.pollIntervalMs) / 60_000) + 5;
-  return Math.max(params.breakoutLookbackMinutes, emaWarmupMinutes);
-}
+const DEFAULT_TIMEFRAMES: readonly CandleTimeframe[] = ['1d'];
 
 export class BotEngine {
   private engineState: EngineState = 'stopped';
@@ -49,6 +43,7 @@ export class BotEngine {
   private lastBalances: Balance[] = [];
   private readonly risk: RiskManager;
   private readonly orders: WorkingOrderManager;
+  private readonly candleFeed: CandleFeedService;
   private readonly strategies: Map<string, IStrategy>;
   private activeStrategy: IStrategy;
   /** Ticks, position closes and cancels run one at a time through this chain. */
@@ -60,12 +55,14 @@ export class BotEngine {
     private readonly bus: EventBus,
     private readonly db: SpotDeckDb,
     private readonly env: Env,
+    candleFeed?: CandleFeedService,
   ) {
     this.mode = env.DRY_RUN ? 'dry_run' : 'live';
     this.config = loadRuntimeConfig(db.getRuntimeSettings(), env.DRY_RUN);
     this.risk = new RiskManager(this.config);
     this.strategies = strategies;
     this.activeStrategy = this.resolveStrategy(this.config.strategyId);
+    this.candleFeed = candleFeed ?? new CandleFeedService(provider, db);
     this.orders = new WorkingOrderManager({
       provider,
       strategy: () => this.activeStrategy,
@@ -83,8 +80,9 @@ export class BotEngine {
     await this.provider.initialize();
     await this.refreshBalances();
     this.activeStrategy.setParams?.(this.config.strategyParams);
-    this.seedStrategyHistory(this.activeStrategy, this.config.watchPairs);
     await this.enqueue(() => this.orders.recover());
+    const seedPairs = new Set([...this.config.watchPairs, ...this.orders.managedPairs()]);
+    await this.hydrateStrategyCandles(this.activeStrategy, seedPairs);
     this.emitState();
     this.emitStrategyState();
     this.bus.log('info', 'BotEngine initialized', {
@@ -169,6 +167,9 @@ export class BotEngine {
     return this.enqueue(async () => {
       const nextConfig = mergeConfig(this.config, patch);
       const strategyChanged = nextConfig.strategyId !== this.config.strategyId;
+      const watchChanged =
+        [...nextConfig.watchPairs].sort().join(',') !==
+        [...this.config.watchPairs].sort().join(',');
 
       if (strategyChanged) {
         const nextStrategy = this.resolveStrategy(nextConfig.strategyId);
@@ -183,7 +184,7 @@ export class BotEngine {
         this.activeStrategy.setParams?.(this.config.strategyParams);
 
         const seedPairs = new Set([...this.config.watchPairs, ...this.orders.managedPairs()]);
-        this.seedStrategyHistory(this.activeStrategy, seedPairs);
+        await this.hydrateStrategyCandles(this.activeStrategy, seedPairs);
         for (const position of openPositions) {
           this.activeStrategy.restorePosition?.(position);
         }
@@ -193,6 +194,10 @@ export class BotEngine {
         this.config = nextConfig;
         this.risk.updateConfig(this.config);
         this.activeStrategy.setParams?.(this.config.strategyParams);
+        if (watchChanged) {
+          const seedPairs = new Set([...this.config.watchPairs, ...this.orders.managedPairs()]);
+          await this.hydrateStrategyCandles(this.activeStrategy, seedPairs);
+        }
         this.db.setRuntimeSettings(this.config);
       }
 
@@ -234,6 +239,7 @@ export class BotEngine {
       }
       provider.resetBalances();
       this.orders.reset();
+      await this.hydrateStrategyCandles(this.activeStrategy, this.config.watchPairs);
       await this.refreshBalances();
       this.emitStrategyState();
       return this.lastBalances;
@@ -248,10 +254,22 @@ export class BotEngine {
     return found;
   }
 
-  private seedStrategyHistory(strategy: IStrategy, pairs: Iterable<string>): void {
-    const since = new Date(Date.now() - historyLookbackMinutes(this.config) * 60_000).toISOString();
-    for (const pair of pairs) {
-      strategy.seedHistory?.(this.db.listTicksSince(pair, since));
+  private strategyTimeframes(strategy: IStrategy): readonly CandleTimeframe[] {
+    return strategy.requiredTimeframes ?? DEFAULT_TIMEFRAMES;
+  }
+
+  private async hydrateStrategyCandles(
+    strategy: IStrategy,
+    pairs: Iterable<string>,
+  ): Promise<void> {
+    if (!strategy.onCandleClose && !strategy.seedCandles) {
+      return;
+    }
+    const seeded = await this.candleFeed.hydrate(pairs, this.strategyTimeframes(strategy));
+    for (const { pair, timeframe, candles } of seeded) {
+      if (candles.length > 0) {
+        strategy.seedCandles?.(pair, timeframe, candles);
+      }
     }
   }
 
@@ -358,14 +376,46 @@ export class BotEngine {
     }
     await this.refreshBalances();
 
-    // Pairs with open positions come first, so stops are not delayed by new entries.
-    for (const pair of new Set([...managed, ...watchPairs])) {
+    const now = Date.now();
+    const activePairs = [...new Set([...managed, ...watchPairs])];
+
+    // Emit newly closed candles (strictly once per closed bar) before live tick checks.
+    if (this.activeStrategy.onCandleClose && this.isAutoTrading()) {
+      const events = await this.candleFeed.pollClosedCandles(
+        activePairs,
+        this.strategyTimeframes(this.activeStrategy),
+        now,
+      );
+      for (const ev of events) {
+        const ticker = fresh.get(ev.pair);
+        if (!ticker || !this.isAutoTrading()) {
+          continue;
+        }
+        try {
+          await this.orders.processCandleClose(
+            ev.pair,
+            ev.timeframe,
+            ev.candles,
+            ticker,
+            watchPairs.includes(ev.pair),
+            now,
+          );
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          logger.error({ err, pair: ev.pair, timeframe: ev.timeframe }, 'Candle close failed');
+          this.bus.log('error', `${ev.pair} (${ev.timeframe}): ${message}`);
+        }
+      }
+    }
+
+    // Pairs with open positions come first, so protective stops are not delayed by new entries.
+    for (const pair of activePairs) {
       const ticker = fresh.get(pair);
       if (!ticker || !this.isAutoTrading()) {
         continue;
       }
       try {
-        await this.orders.processPair(ticker, watchPairs.includes(pair), Date.now());
+        await this.orders.processPair(ticker, watchPairs.includes(pair), now);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         logger.error({ err, pair }, 'Pair processing failed');

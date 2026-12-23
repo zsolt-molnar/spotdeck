@@ -1,5 +1,4 @@
 import {
-  DEFAULT_BEAR_CAPITULATION_PARAMS,
   DEFAULT_PARAMS_BY_STRATEGY,
   DEFAULT_RUNTIME_CONFIG,
   MAX_SPREAD_PCT_LIMIT,
@@ -11,11 +10,17 @@ import {
   runtimeConfigBodySchema,
   strategyParamsSchemaFor,
 } from '@spotdeck/shared';
-import { roundTripFeeRate } from '../strategies/exit-levels.js';
 import { d } from '../utils/decimal.js';
 import { logger } from '../utils/logger.js';
 
 export const DEFAULT_CONFIG: RuntimeConfig = DEFAULT_RUNTIME_CONFIG;
+
+const RETIRED_STRATEGIES = new Set([
+  'manual_only',
+  'threshold_dip',
+  'bull_momentum',
+  'bear_capitulation',
+]);
 
 function mergeStrategyParams(current: RuntimeConfig, patch: RuntimeConfigBody): StrategyParams {
   const nextStrategyId = patch.strategyId ?? current.strategyId;
@@ -52,15 +57,42 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** `manual_only` no longer exists. Its saved parameters may belong to any strategy. */
-function replaceManualOnly(saved: unknown): unknown {
-  if (!isRecord(saved) || saved.strategyId !== 'manual_only') {
+/** Migrates removed strategies to `daily_trend_breakout` while keeping user portfolio caps. */
+function replaceRetiredStrategy(saved: unknown): unknown {
+  if (!isRecord(saved) || typeof saved.strategyId !== 'string') {
     return saved;
   }
-  logger.warn('Saved strategy manual_only was removed; using threshold_dip');
+  if (!RETIRED_STRATEGIES.has(saved.strategyId)) {
+    return saved;
+  }
+  logger.warn(
+    { retiredStrategyId: saved.strategyId },
+    'Saved strategy was retired; using daily_trend_breakout',
+  );
   const { strategyParams, ...rest } = saved;
-  const keepParams = isRecord(strategyParams) && 'dipPct' in strategyParams;
-  return { ...rest, strategyId: 'threshold_dip', ...(keepParams ? { strategyParams } : {}) };
+  const preservedExecution = isRecord(strategyParams)
+    ? {
+        ...(strategyParams.executionMode !== undefined
+          ? { executionMode: strategyParams.executionMode }
+          : {}),
+        ...(strategyParams.estimatedTakerFeeBps !== undefined
+          ? { estimatedTakerFeeBps: strategyParams.estimatedTakerFeeBps }
+          : {}),
+        ...(strategyParams.makerEntryTimeoutSec !== undefined
+          ? { makerEntryTimeoutSec: strategyParams.makerEntryTimeoutSec }
+          : {}),
+        ...(strategyParams.makerExitTimeoutSec !== undefined
+          ? { makerExitTimeoutSec: strategyParams.makerExitTimeoutSec }
+          : {}),
+      }
+    : undefined;
+  return {
+    ...rest,
+    strategyId: DEFAULT_RUNTIME_CONFIG.strategyId,
+    ...(preservedExecution && Object.keys(preservedExecution).length > 0
+      ? { strategyParams: preservedExecution }
+      : {}),
+  };
 }
 
 /**
@@ -88,14 +120,6 @@ function clampSavedSettings(saved: unknown): unknown {
         adjusted.push(key);
       }
     }
-    if (
-      saved.strategyId === 'bear_capitulation' &&
-      typeof params.maxHoldMinutes === 'number' &&
-      params.maxHoldMinutes < 1
-    ) {
-      params.maxHoldMinutes = DEFAULT_BEAR_CAPITULATION_PARAMS.maxHoldMinutes;
-      adjusted.push('maxHoldMinutes');
-    }
     next.strategyParams = params;
   }
   if (adjusted.length > 0) {
@@ -104,14 +128,14 @@ function clampSavedSettings(saved: unknown): unknown {
   return next;
 }
 
-/** Loads saved settings. Unknown keys, such as the old dip/bounce thresholds, are dropped. */
+/** Loads saved settings. Unknown keys from retired strategies are dropped safely. */
 export function loadRuntimeConfig(saved: unknown, dryRun: boolean): RuntimeConfig {
   const base = { ...DEFAULT_CONFIG, dryRun };
   if (!saved) {
     return base;
   }
   try {
-    const current = clampSavedSettings(replaceManualOnly(saved));
+    const current = clampSavedSettings(replaceRetiredStrategy(saved));
     return mergeConfig(base, runtimeConfigBodySchema.parse(current));
   } catch (err) {
     logger.warn({ err }, 'Saved settings are invalid; using defaults');
@@ -120,10 +144,13 @@ export function loadRuntimeConfig(saved: unknown, dryRun: boolean): RuntimeConfi
 }
 
 export function configWarnings(config: RuntimeConfig): string[] {
-  const frictionPct = roundTripFeeRate(config.strategyParams).mul(100);
-  return d(config.strategyParams.takeProfitPct).lt(frictionPct)
-    ? [
-        `Take profit ${config.strategyParams.takeProfitPct}% is below round-trip fees of ${frictionPct.toFixed()}%`,
-      ]
-    : [];
+  const params = config.strategyParams;
+  if ('targetAtrMultiple' in params && 'stopAtrMultiple' in params) {
+    if (d(params.targetAtrMultiple).lte(params.stopAtrMultiple)) {
+      return [
+        `Target ATR multiple (${params.targetAtrMultiple}x) is not above stop ATR multiple (${params.stopAtrMultiple}x)`,
+      ];
+    }
+  }
+  return [];
 }

@@ -1,15 +1,15 @@
 import type { StrategyName } from '@spotdeck/shared';
 import type { IStrategy } from '../core/strategy.interface.js';
-import { BearCapitulationStrategy } from './bear-capitulation.strategy.js';
-import { BullMomentumStrategy } from './bull-momentum.strategy.js';
-import { ThresholdDipStrategy } from './threshold-dip.strategy.js';
+import { DailyMaTrendStrategy } from './daily-ma-trend.strategy.js';
+import { DailyTrendBreakoutStrategy } from './daily-trend-breakout.strategy.js';
+import { SwingPullbackStrategy } from './swing-pullback.strategy.js';
 
-export { BearCapitulationStrategy, BullMomentumStrategy, ThresholdDipStrategy };
+export { DailyMaTrendStrategy, DailyTrendBreakoutStrategy, SwingPullbackStrategy };
 
 export function createStrategyRegistry(): Map<StrategyName, IStrategy> {
   return new Map<StrategyName, IStrategy>([
-    ['threshold_dip', new ThresholdDipStrategy()],
-    ['bull_momentum', new BullMomentumStrategy()],
-    ['bear_capitulation', new BearCapitulationStrategy()],
+    ['daily_trend_breakout', new DailyTrendBreakoutStrategy()],
+    ['daily_ma_trend', new DailyMaTrendStrategy()],
+    ['swing_pullback', new SwingPullbackStrategy()],
   ]);
 }

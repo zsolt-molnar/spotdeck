@@ -20,6 +20,8 @@ async function setupEngine(initialPosition?: {
   baseAmount: string;
   entryQuoteSpent: string;
   trailingPeak?: string;
+  stopPrice?: string;
+  targetPrice?: string;
   openedAt?: string;
 }) {
   const env = loadEnv({ DRY_RUN: true, REVX_API_KEY: '', UI_AUTH_TOKEN: '', ALLOWED_ORIGINS: '' });
@@ -37,7 +39,9 @@ async function setupEngine(initialPosition?: {
       baseAmount: initialPosition.baseAmount,
       entryQuoteSpent: initialPosition.entryQuoteSpent,
       trailingPeak: initialPosition.trailingPeak,
-      phase: initialPosition.trailingPeak ? 'TRAILING_EXIT' : 'HOLDING',
+      stopPrice: initialPosition.stopPrice,
+      targetPrice: initialPosition.targetPrice,
+      phase: 'HOLDING',
       openedAt: initialPosition.openedAt ?? new Date().toISOString(),
     });
   }
@@ -65,45 +69,45 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1500): Promise<void
 }
 
 describe('BotEngine strategy hot-swap', () => {
-  it('preserves an open position and executes exits cleanly after hot-swapping threshold_dip -> bull_momentum', async () => {
+  it('preserves an open position and executes target exit cleanly after hot-swapping daily_trend_breakout -> swing_pullback', async () => {
     const { engine, feed, db } = await setupEngine({
       pair: 'ETH/USD',
       entryFillPrice: '1000',
       baseAmount: '0.1',
       entryQuoteSpent: '100',
       trailingPeak: '1025',
+      stopPrice: '960',
+      targetPrice: '1050',
     });
 
-    // Position is restored under threshold_dip in TRAILING_EXIT.
+    // Position is restored under daily_trend_breakout in HOLDING.
     expect(engine.getStrategyStatus().pairs['ETH/USD']).toMatchObject({
-      phase: 'TRAILING_EXIT',
+      phase: 'HOLDING',
       positionBaseSize: '0.1',
-      trailingPeak: '1025',
+      highestClose: '1025',
     });
 
-    // Hot-swap to bull_momentum with tighter trail and market_only so exit fills immediately.
+    // Hot-swap to swing_pullback with market_only so exit fills immediately when target hits.
     await engine.updateConfig({
-      strategyId: 'bull_momentum',
+      strategyId: 'swing_pullback',
       pollIntervalMs: 1000,
       strategyParams: {
         executionMode: 'market_only',
-        takeProfitPct: '1.5',
-        trailDropPct: '0.45',
-        stopLossPct: '2.0',
       },
     });
 
-    // Open position and trailingPeak transferred intact to bull_momentum; old strategy cleared.
-    expect(engine.getState().config.strategyId).toBe('bull_momentum');
+    // Open position and locked stop/target transferred intact to swing_pullback.
+    expect(engine.getState().config.strategyId).toBe('swing_pullback');
     expect(engine.getStrategyStatus().pairs['ETH/USD']).toMatchObject({
-      phase: 'TRAILING_EXIT',
+      phase: 'HOLDING',
       positionBaseSize: '0.1',
-      trailingPeak: '1025',
+      stopPrice: '960',
+      targetExitPrice: '1050',
     });
     expect(db.listPositions('dry_run')).toHaveLength(1);
 
-    // Pull back >= 0.45% from trailingPeak 1025 -> bull_momentum exits the transferred position.
-    feed.set('ETH/USD', '1019.00', '1019.10');
+    // Price rallies past targetPrice (1050) -> swing_pullback exits via target_take_profit.
+    feed.set('ETH/USD', '1055.00', '1055.10');
     await engine.start();
     await waitFor(() => db.listPositions('dry_run').length === 0);
 
@@ -114,13 +118,13 @@ describe('BotEngine strategy hot-swap', () => {
       amountType: 'base',
       executedBaseAmount: '0.1',
       status: 'filled',
-      reason: 'trailing_take_profit',
+      reason: 'target_take_profit',
     });
     expect(Number(sell?.realizedPnlQuote)).toBeGreaterThan(0);
   });
 
-  it('enforces the bear_capitulation time_stop on an old position after hot-swap', async () => {
-    const oldOpenedAt = new Date(Date.now() - 120 * 60_000).toISOString();
+  it('enforces the swing_pullback maxHoldHours time_stop on an aged position after hot-swap', async () => {
+    const oldOpenedAt = new Date(Date.now() - 80 * 3_600_000).toISOString();
     const { engine, feed, db } = await setupEngine({
       pair: 'ETH/USD',
       entryFillPrice: '1000',
@@ -129,15 +133,11 @@ describe('BotEngine strategy hot-swap', () => {
       openedAt: oldOpenedAt,
     });
 
-    // Switch to bear_capitulation with 60m mandatory time-stop -> position aged 120m exits via time_stop.
     await engine.updateConfig({
-      strategyId: 'bear_capitulation',
+      strategyId: 'swing_pullback',
       pollIntervalMs: 1000,
       strategyParams: {
-        maxHoldMinutes: 60,
-        takeProfitPct: '1.4',
-        trailDropPct: '0.30',
-        stopLossPct: '2.2',
+        maxHoldHours: 72,
       },
     });
     expect(engine.getStrategyStatus().pairs['ETH/USD']).toMatchObject({
@@ -170,12 +170,12 @@ describe('BotEngine strategy hot-swap', () => {
 
     await expect(
       engine.updateConfig({
-        strategyId: 'bull_momentum',
-        strategyParams: { fastEmaTicks: 40, slowEmaTicks: 20 },
+        strategyId: 'daily_ma_trend',
+        strategyParams: { mode: 'ema_cross', fastPeriod: 60, slowPeriod: 50 },
       }),
     ).rejects.toThrow();
 
-    expect(engine.getState().config.strategyId).toBe('threshold_dip');
+    expect(engine.getState().config.strategyId).toBe('daily_trend_breakout');
     expect(engine.getStrategyStatus().pairs['ETH/USD']?.positionBaseSize).toBe('0.1');
   });
 });

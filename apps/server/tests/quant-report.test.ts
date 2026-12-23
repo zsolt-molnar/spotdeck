@@ -64,19 +64,19 @@ function tick(pair: string, minute: number, bid: string): void {
 
 /** A maker win of 2 USD, a stopped-out loss of 1.0891 USD, a rejection and a holding. */
 function seedSample(): void {
-  order('win-buy', 0, { reason: 'dip_rebound_buy' });
+  order('win-buy', 0, { reason: 'swing_pullback_buy' });
   order('win-sell', 10, {
     side: 'sell',
     averageFillPrice: '102',
     realizedPnlQuote: '2',
-    reason: 'trailing_take_profit',
+    reason: 'target_take_profit',
   });
   tick('SOL/USD', 1, '99.5');
   tick('SOL/USD', 5, '102.5');
   tick('SOL/USD', 9, '102');
   tick('SOL/USD', 11, '150');
 
-  order('loss-buy', 20, { pair: 'ETH/USD', reason: 'dip_rebound_buy' });
+  order('loss-buy', 20, { pair: 'ETH/USD', reason: 'swing_pullback_buy' });
   order('loss-sell', 40, {
     pair: 'ETH/USD',
     side: 'sell',
@@ -135,7 +135,7 @@ describe('quant report', () => {
         maxDrawdownQuote: '1.0891',
       },
       exitReasons: {
-        trailing_take_profit: { count: 1, netPnlQuote: '2' },
+        target_take_profit: { count: 1, netPnlQuote: '2' },
         stop_loss: { count: 1, netPnlQuote: '-1.0891' },
       },
       lossMakingTakeProfits: { count: 0 },
@@ -199,13 +199,13 @@ describe('quant report', () => {
       status: 'cancelled',
       averageFillPrice: '103',
       realizedPnlQuote: '3',
-      reason: 'trailing_take_profit',
+      reason: 'target_take_profit',
     });
     order('rest', 6, {
       side: 'sell',
       averageFillPrice: '99',
       realizedPnlQuote: '-1',
-      reason: 'trailing_take_profit',
+      reason: 'target_take_profit',
     });
     const result = report();
     expect(result.trades).toMatchObject([

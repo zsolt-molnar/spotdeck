@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type {
   Balance,
+  Candle,
+  CandleTimeframe,
   LimitOrderRequest,
   MarketOrderRequest,
   OrderResult,
@@ -15,7 +17,6 @@ import { ExchangeError } from '../core/exchange.error.js';
 import type { IExchangeProvider } from '../core/exchange.interface.js';
 import type { IStrategy, RestoredPosition } from '../core/strategy.interface.js';
 import type { SpotDeckDb } from '../db/sqlite.js';
-import { exitLevels } from '../strategies/exit-levels.js';
 import { d, dStr } from '../utils/decimal.js';
 import { logger } from '../utils/logger.js';
 import { quoteReceived, quoteSpent } from '../utils/order-math.js';
@@ -44,6 +45,8 @@ interface Position {
   baseAmount: string;
   entryQuoteSpent: string;
   trailingPeak?: string;
+  stopPrice?: string;
+  targetPrice?: string;
   openedAt: string;
 }
 
@@ -64,6 +67,8 @@ export interface WorkingOrderDeps {
   /** False once the engine is paused or stopped, including in the middle of a tick. */
   canTrade: () => boolean;
   refreshBalances: () => Promise<BalanceSnapshot>;
+  /** Replaces the system time in replays. */
+  clock?: () => number;
 }
 
 /** Strategies retry failures by themselves; a user close turns them into an HTTP error. */
@@ -106,7 +111,11 @@ export class WorkingOrderManager {
   private readonly exitChases = new Map<string, number>();
   private readonly lastRejection = new Map<string, { key: string; at: number }>();
 
-  constructor(private readonly deps: WorkingOrderDeps) {}
+  private readonly clock: () => number;
+
+  constructor(private readonly deps: WorkingOrderDeps) {
+    this.clock = deps.clock ?? (() => Date.now());
+  }
 
   /** Pairs that must be watched even if they left the watchlist. */
   managedPairs(): string[] {
@@ -117,23 +126,34 @@ export class WorkingOrderManager {
     return this.working.size > 0 || this.legacy.size > 0;
   }
 
+  hasWorkingOrder(pair: string): boolean {
+    return this.working.has(pairToSlash(pair));
+  }
+
   positionCount(): number {
     return this.positions.size;
   }
 
-  /** Snapshots open positions (with latest trailing peaks) for hot-swapping to another strategy. */
+  /** Snapshots open positions (with latest high-water/stop/target levels) for strategy hot-swaps. */
   openPositionsForTransfer(): RestoredPosition[] {
     const snapshots = this.deps.strategy().getPairStates();
     const out: RestoredPosition[] = [];
     for (const [pair, pos] of this.positions) {
-      const trailingPeak = snapshots[pair]?.trailingPeak ?? pos.trailingPeak;
+      const snap = snapshots[pair];
+      const trailingPeak = snap?.trailingPeak ?? pos.trailingPeak;
+      const stopPrice = snap?.stopPrice ?? pos.stopPrice;
+      const targetPrice = snap?.targetExitPrice ?? pos.targetPrice;
       pos.trailingPeak = trailingPeak;
+      pos.stopPrice = stopPrice;
+      pos.targetPrice = targetPrice;
       out.push({
         pair,
         entryFillPrice: pos.entryFillPrice,
         baseAmount: pos.baseAmount,
         entryQuoteSpent: pos.entryQuoteSpent,
         trailingPeak,
+        stopPrice,
+        targetPrice,
         openedAt: pos.openedAt,
       });
     }
@@ -147,7 +167,7 @@ export class WorkingOrderManager {
     }
   }
 
-  realizedToday(now = Date.now()): Record<string, string> {
+  realizedToday(now = this.clock()): Record<string, string> {
     return this.deps.db.realizedPnlByQuote(this.deps.mode, startOfDay(now));
   }
 
@@ -167,6 +187,8 @@ export class WorkingOrderManager {
           baseAmount: p.baseAmount,
           entryQuoteSpent: p.entryQuoteSpent,
           trailingPeak: p.trailingPeak,
+          stopPrice: p.stopPrice,
+          targetPrice: p.targetPrice,
           openedAt: p.openedAt,
         };
         this.positions.set(p.pair, position);
@@ -209,7 +231,52 @@ export class WorkingOrderManager {
     await this.cancelLegacyOrders();
   }
 
-  /** One tick for one pair: settle the working order, enforce stops, then ask the strategy. */
+  /** Evaluates a newly closed candle bar and executes any resulting strategy signal. */
+  async processCandleClose(
+    pair: string,
+    timeframe: CandleTimeframe,
+    candles: readonly Candle[],
+    ticker: Ticker,
+    allowEntries: boolean,
+    now: number,
+  ): Promise<void> {
+    const strategy = this.deps.strategy();
+    const ctx = { ticker, config: this.deps.config(), now };
+    strategy.observe?.(ctx);
+
+    const working = this.working.get(pair);
+    const busy = working
+      ? await this.manageWorkingOrder(working, ticker, allowEntries, now)
+      : false;
+    const signal = strategy.onCandleClose?.(pair, timeframe, candles, ctx) ?? null;
+    if (this.positions.has(pair)) {
+      this.persist(pair);
+    }
+    if (busy || !signal) {
+      return;
+    }
+    await this.submitStrategySignal(signal, ticker, allowEntries, now);
+  }
+
+  /** Submits a pre-computed strategy signal (used by live candle closes and next-bar-open backtests). */
+  async submitStrategySignal(
+    signal: StrategySignal,
+    ticker: Ticker,
+    allowEntries: boolean,
+    now: number,
+  ): Promise<void> {
+    if (signal.side === 'buy' && !allowEntries) {
+      return;
+    }
+    const pair = ticker.pair;
+    const working = this.working.get(pair);
+    if (working && (await this.manageWorkingOrder(working, ticker, allowEntries, now))) {
+      return;
+    }
+    await this.submitSignal(this.withFallback(signal, ticker), ticker, now);
+  }
+
+  /** One tick for one pair: settle the working order, enforce protective stops, then ask `onTick`. */
   async processPair(ticker: Ticker, allowEntries: boolean, now: number): Promise<void> {
     const strategy = this.deps.strategy();
     const { config } = this.deps;
@@ -222,10 +289,6 @@ export class WorkingOrderManager {
       return;
     }
     const signal = strategy.onTick(ctx);
-    const phase = strategy.getPairStates()[pair]?.phase;
-    if (phase === 'HOLDING') {
-      this.exitChases.delete(pair);
-    }
     if (this.positions.has(pair)) {
       this.persist(pair);
     }
@@ -286,7 +349,7 @@ export class WorkingOrderManager {
         reason: 'user_close',
       },
       ticker,
-      Date.now(),
+      this.clock(),
       true,
     );
     if (!('order' in result)) {
@@ -316,7 +379,7 @@ export class WorkingOrderManager {
     const { db, mode } = this.deps;
     const strategy = this.deps.strategy();
     for (const order of db.listUnfinishedOrders(mode)) {
-      this.record({ ...order, status: 'cancelled', updatedAt: new Date().toISOString() });
+      this.record({ ...order, status: 'cancelled', updatedAt: this.nowIso() });
     }
     for (const { pair } of db.listPositions(mode)) {
       db.deletePosition(mode, pair);
@@ -328,7 +391,7 @@ export class WorkingOrderManager {
     strategy.reset?.();
   }
 
-  /** Returns true while the pair is busy and the strategy must not be asked for a signal. */
+  /** Returns true while the pair is busy and the strategy must not place another order. */
   private async manageWorkingOrder(
     working: WorkingOrder,
     ticker: Ticker,
@@ -360,24 +423,23 @@ export class WorkingOrderManager {
     if (!held) {
       return true;
     }
-    const levels = exitLevels(held, params);
+    const stopPrice = this.deps.strategy().getPairStates()[pair]?.stopPrice ?? held.stopPrice;
     const bid = d(ticker.bid);
-    const stopHit = levels.stop !== null && bid.lte(levels.stop);
-    const atFloor = bid.lte(levels.breakevenFloor);
-    if (!stopHit && !atFloor && ageSec < params.makerExitTimeoutSec) {
+    const stopHit = stopPrice !== undefined && bid.lte(stopPrice);
+    if (!stopHit && ageSec < params.makerExitTimeoutSec) {
       return true;
     }
     if (!(await this.cancelAndSettle(working))) {
       return true;
     }
     const remaining = this.positions.get(pair);
-    if (!remaining || stopHit || bid.lt(levels.noLossFloor)) {
-      // The strategy now emits the stop-loss, or goes back to holding instead of selling at a loss.
+    if (!remaining || stopHit) {
+      // If stop was hit, return false so `onTick` immediately emits the urgent market stop-loss.
       return false;
     }
 
     const chases = this.exitChases.get(pair) ?? 0;
-    const useMarket = atFloor || chases >= MAX_EXIT_CHASES;
+    const useMarket = chases >= MAX_EXIT_CHASES;
     this.exitChases.set(pair, chases + 1);
     await this.submitSignal(
       {
@@ -388,7 +450,7 @@ export class WorkingOrderManager {
         amount: remaining.baseAmount,
         triggerSource: 'strategy',
         urgency: useMarket ? 'immediate_market' : 'maker_preferred',
-        reason: 'trailing_take_profit',
+        reason: working.order.reason ?? 'atr_trailing_exit',
       },
       ticker,
       now,
@@ -396,17 +458,13 @@ export class WorkingOrderManager {
     return true;
   }
 
-  /** Near breakeven or after repeated maker rejections there is no room left to wait for a maker fill. */
+  /** Escalates maker sells to market after repeated post-only rejections or timeouts. */
   private withFallback(signal: StrategySignal, ticker: Ticker): StrategySignal {
-    const held = this.positions.get(ticker.pair);
-    if (signal.reason !== 'trailing_take_profit' || !held) {
+    if (signal.side !== 'sell' || signal.urgency !== 'maker_preferred') {
       return signal;
     }
-    const { breakevenFloor } = exitLevels(held, this.deps.config().strategyParams);
     const chases = this.exitChases.get(ticker.pair) ?? 0;
-    return d(ticker.bid).lte(breakevenFloor) || chases >= MAX_EXIT_CHASES
-      ? { ...signal, urgency: 'immediate_market' }
-      : signal;
+    return chases >= MAX_EXIT_CHASES ? { ...signal, urgency: 'immediate_market' } : signal;
   }
 
   /** `userRequested` also sends while the engine is paused or stopped. */
@@ -532,12 +590,12 @@ export class WorkingOrderManager {
     working.missedLookups += 1;
     if (
       working.missedLookups < MISSING_ORDER_LOOKUPS ||
-      Date.now() - working.placedAt < MISSING_ORDER_AGE_MS
+      this.clock() - working.placedAt < MISSING_ORDER_AGE_MS
     ) {
       return null;
     }
     this.deps.bus.log('error', `${pair}: the exchange has no record of the order; dropping it`);
-    return { ...working.order, status: 'cancelled', updatedAt: new Date().toISOString() };
+    return { ...working.order, status: 'cancelled', updatedAt: this.nowIso() };
   }
 
   /** Returns true once the order is confirmed closed and booked. */
@@ -652,6 +710,7 @@ export class WorkingOrderManager {
           entryQuoteSpent: spent,
           openedAt: order.updatedAt ?? order.createdAt,
         });
+        this.exitChases.delete(pair);
         notify = () =>
           order.status === 'filled'
             ? strategy.onOrderFilled(order, this.tickerAt(pair, price))
@@ -687,11 +746,7 @@ export class WorkingOrderManager {
         this.exitChases.delete(pair);
         notify = () => strategy.onOrderFilled(order, this.tickerAt(pair, price));
       } else {
-        if (
-          order.reason === 'trailing_take_profit' &&
-          order.orderType === 'limit' &&
-          order.status === 'rejected'
-        ) {
+        if (order.orderType === 'limit' && order.status === 'rejected') {
           this.exitChases.set(pair, (this.exitChases.get(pair) ?? 0) + 1);
         }
         notify = () =>
@@ -715,14 +770,14 @@ export class WorkingOrderManager {
       ask: price,
       mid: price,
       spreadPct: '0',
-      ts: new Date().toISOString(),
+      ts: this.nowIso(),
     };
   }
 
   private record(order: OrderResult): void {
     const { db, bus } = this.deps;
     db.saveOrder(order);
-    bus.emit({ type: 'ORDER_EVENT', payload: order, ts: new Date().toISOString() });
+    bus.emit({ type: 'ORDER_EVENT', payload: order, ts: this.nowIso() });
     bus.log(
       'info',
       `${order.side.toUpperCase()} ${order.pair} ${order.orderType} ${order.status}`,
@@ -745,9 +800,13 @@ export class WorkingOrderManager {
     }
     const snapshot = strategy.getPairStates()[pair];
     if (position && snapshot) {
-      position.trailingPeak = snapshot.trailingPeak;
+      position.trailingPeak = snapshot.trailingPeak ?? position.trailingPeak;
+      position.stopPrice = snapshot.stopPrice ?? position.stopPrice;
+      position.targetPrice = snapshot.targetExitPrice ?? position.targetPrice;
     }
     const trailingPeak = snapshot?.trailingPeak ?? position?.trailingPeak;
+    const stopPrice = snapshot?.stopPrice ?? position?.stopPrice;
+    const targetPrice = snapshot?.targetExitPrice ?? position?.targetPrice;
     const workingPhase = working?.side === 'buy' ? 'WORKING_BUY' : 'WORKING_SELL';
     db.savePosition({
       mode,
@@ -755,16 +814,16 @@ export class WorkingOrderManager {
       baseAsset: parsePair(pair).base,
       ...position,
       trailingPeak,
-      phase: working
-        ? workingPhase
-        : (snapshot?.phase ?? (trailingPeak ? 'TRAILING_EXIT' : 'HOLDING')),
+      stopPrice,
+      targetPrice,
+      phase: working ? workingPhase : (snapshot?.phase ?? 'HOLDING'),
       workingOrderId: working?.exchangeOrderId || undefined,
       workingClientOrderId: working?.clientOrderId,
-      openedAt: position?.openedAt ?? working?.createdAt ?? new Date().toISOString(),
+      openedAt: position?.openedAt ?? working?.createdAt ?? this.nowIso(),
     });
   }
 
-  private emitRejection(order: OrderRequest, reasons: string[], now = Date.now()): void {
+  private emitRejection(order: OrderRequest, reasons: string[], now = this.clock()): void {
     const pair = pairToSlash(order.pair);
     // A blocked signal repeats every tick; report it again only when the cause changes.
     const key = `${order.side}:${reasons.join(';').replace(/[\d.]+/g, '#')}`;
@@ -776,7 +835,7 @@ export class WorkingOrderManager {
     this.deps.bus.emit({
       type: 'RISK_REJECTED',
       payload: { reasons, clientOrderId: order.clientOrderId, pair, side: order.side },
-      ts: new Date().toISOString(),
+      ts: this.nowIso(),
     });
     try {
       this.deps.db.saveRiskRejection({
@@ -786,7 +845,7 @@ export class WorkingOrderManager {
         triggerSource: order.triggerSource,
         clientOrderId: order.clientOrderId,
         reasons,
-        createdAt: new Date().toISOString(),
+        createdAt: this.nowIso(),
       });
     } catch (err) {
       // Diagnostics only, so a failed write must not interrupt trading.
@@ -794,11 +853,15 @@ export class WorkingOrderManager {
     }
   }
 
+  private nowIso(): string {
+    return new Date(this.clock()).toISOString();
+  }
+
   private track(order: OrderResult, placedAt = Date.parse(order.createdAt)): WorkingOrder {
     return { order, placedAt, missedLookups: 0 };
   }
 
-  private unsentOrder(request: OrderRequest, createdAt = new Date().toISOString()): OrderResult {
+  private unsentOrder(request: OrderRequest, createdAt = this.nowIso()): OrderResult {
     return {
       exchangeOrderId: '',
       clientOrderId: request.clientOrderId,

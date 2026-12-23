@@ -1,67 +1,89 @@
+import { DEFAULT_DAILY_TREND_BREAKOUT_PARAMS } from '@spotdeck/shared';
 import { describe, expect, it, vi } from 'vitest';
 import { ExchangeError } from '../src/core/exchange.error.js';
 import { d } from '../src/utils/decimal.js';
-import { config, createRig, enter } from './helpers/harness.js';
+import {
+  config,
+  createRig,
+  enter,
+  triggerBreakoutBuy,
+  triggerTrailingExit,
+} from './helpers/harness.js';
 
 const ETH = 'ETH/USD';
 
+const TEST_PARAMS = {
+  ...DEFAULT_DAILY_TREND_BREAKOUT_PARAMS,
+  breakoutDays: 3,
+  atrPeriod: 3,
+  atrExitMultiple: '1.0',
+  hardStopPct: '10',
+  makerEntryTimeoutSec: 40,
+  makerExitTimeoutSec: 25,
+};
+
 describe('working orders', () => {
-  it('enters as a maker and exits exactly the acquired base for a profit', async () => {
+  it('enters as a maker on candle close and exits exactly the acquired base for a profit', async () => {
     const rig = await createRig();
     await enter(rig, ETH);
     expect(rig.phase(ETH)).toBe('HOLDING');
     expect(d(rig.balance('ETH')).gt(2)).toBe(true);
 
-    await rig.tick(ETH, '1000.00', '1000.05');
-    await rig.tick(ETH, '997.00', '997.05');
+    await triggerTrailingExit(rig, ETH, 1120, 1050);
     expect(rig.phase(ETH)).toBe('WORKING_SELL');
-    await rig.tick(ETH, '997.50', '997.55');
+    await rig.tick(ETH, '1051.00', '1051.05');
 
     expect(rig.phase(ETH)).toBe('WATCHING');
     expect(rig.balance('ETH')).toBe('2');
     const [sell, buy] = rig.db.listOrders();
-    expect(sell).toMatchObject({ side: 'sell', amountType: 'base', isMaker: true, feeAmount: '0' });
+    expect(sell).toMatchObject({
+      side: 'sell',
+      amountType: 'base',
+      isMaker: true,
+      feeAmount: '0',
+      reason: 'atr_trailing_exit',
+    });
     expect(sell?.executedBaseAmount).toBe(buy?.executedBaseAmount);
     expect(d(sell?.realizedPnlQuote ?? '0').gt(0)).toBe(true);
-    expect(rig.manager.realizedToday()).toEqual({ USD: sell?.realizedPnlQuote });
+    expect(rig.manager.realizedToday(rig.clock.now)).toEqual({ USD: sell?.realizedPnlQuote });
     expect(rig.db.listPositions('dry_run')).toEqual([]);
   });
 
   it('never creates a holding from a refused buy', async () => {
-    const rig = await createRig(config({ maxSpreadPct: '0.000001' }));
-    await enter(rig, ETH);
-    expect(rig.phase(ETH)).toBe('ARMED_DIP');
+    const rig = await createRig(config({ maxSpreadPct: '0.000001', strategyParams: TEST_PARAMS }));
+    await triggerBreakoutBuy(rig, ETH);
+    expect(rig.phase(ETH)).toBe('WATCHING');
     expect(rig.manager.positionCount()).toBe(0);
     expect(rig.db.listOrders()).toEqual([]);
   });
 
   it('saves a repeated risk rejection once per minute and survives a failed write', async () => {
-    const rig = await createRig(config({ maxSpreadPct: '0.000001' }));
+    const rig = await createRig(config({ maxSpreadPct: '0.000001', strategyParams: TEST_PARAMS }));
     const saved = () =>
       rig.db.db.prepare('SELECT mode, pair, side, reasons FROM risk_rejections').all();
-    await enter(rig, ETH);
-    await rig.tick(ETH, '978.00', '978.05');
+    const bars = await triggerBreakoutBuy(rig, ETH);
+    await rig.closeCandle(ETH, '1d', bars, '1020.00', '1020.05');
     expect(saved()).toEqual([
       { mode: 'dry_run', pair: ETH, side: 'buy', reasons: expect.stringContaining('Spread') },
     ]);
 
-    await rig.tick(ETH, '978.00', '978.05', 60_000);
+    await rig.closeCandle(ETH, '1d', bars, '1020.00', '1020.05', 60_000);
     expect(saved()).toHaveLength(2);
 
     vi.spyOn(rig.db, 'saveRiskRejection').mockImplementation(() => {
       throw new Error('disk full');
     });
-    await expect(rig.tick(ETH, '978.00', '978.05', 60_000)).resolves.toBeUndefined();
-    expect(rig.phase(ETH)).toBe('ARMED_DIP');
+    await expect(
+      rig.closeCandle(ETH, '1d', bars, '1020.00', '1020.05', 60_000),
+    ).resolves.toBeUndefined();
+    expect(rig.phase(ETH)).toBe('WATCHING');
   });
 
   it('cancels an unfilled entry after the timeout', async () => {
     const rig = await createRig();
-    for (const price of ['1000.00', '1000.00', '1000.00', '975.00', '979.00']) {
-      await rig.tick(ETH, price, d(price).plus('0.05').toFixed(2));
-    }
+    await triggerBreakoutBuy(rig, ETH);
     expect(rig.phase(ETH)).toBe('WORKING_BUY');
-    await rig.tick(ETH, '980.00', '980.05', 41_000);
+    await rig.tick(ETH, '1025.00', '1025.05', 41_000);
     expect(rig.db.listOrders()[0]?.status).toBe('cancelled');
     expect(rig.balance('USD')).toBe('10000');
     expect(rig.manager.positionCount()).toBe(0);
@@ -70,8 +92,7 @@ describe('working orders', () => {
   it('cancels a resting sell before the stop-loss market sell', async () => {
     const rig = await createRig();
     await enter(rig, ETH);
-    await rig.tick(ETH, '1000.00', '1000.05');
-    await rig.tick(ETH, '997.00', '997.05');
+    await triggerTrailingExit(rig, ETH, 1120, 1050);
     expect(rig.phase(ETH)).toBe('WORKING_SELL');
 
     const calls: string[] = [];
@@ -85,7 +106,7 @@ describe('working orders', () => {
       calls.push(`market ${order.side}`);
       return market(order);
     });
-    // The spread is also far above maxSpreadPct.
+    // Drops below 10% hardStopPct (~918) even with wide spread.
     await rig.tick(ETH, '900.00', '930.00', 1000);
 
     expect(calls).toEqual(['cancel', 'market sell']);
@@ -94,28 +115,36 @@ describe('working orders', () => {
     expect(rig.phase(ETH)).toBe('WATCHING');
   });
 
-  it('holds instead of selling when price gaps below breakeven', async () => {
+  it('executes an ATR trailing trend exit even when below entry cost (no legacy noLossFloor veto)', async () => {
     const rig = await createRig();
-    await enter(rig, ETH);
-    await rig.tick(ETH, '1000.00', '1000.05');
-    await rig.tick(ETH, '997.00', '997.05');
-    await rig.tick(ETH, '970.00', '970.05', 1000);
-    expect(rig.phase(ETH)).toBe('HOLDING');
-    expect(rig.db.listOrders()[0]?.status).toBe('cancelled');
-    expect(rig.manager.positionCount()).toBe(1);
+    await enter(rig, ETH); // filled near 1020
+    // Price drops to 960 (above 10% hard stop ~918, but well below entry and ATR trail).
+    await triggerTrailingExit(rig, ETH, 1020, 960);
+    expect(rig.phase(ETH)).toBe('WORKING_SELL');
+    await rig.tick(ETH, '961.00', '961.05');
+    expect(rig.phase(ETH)).toBe('WATCHING');
+    const [sell] = rig.db.listOrders();
+    expect(sell).toMatchObject({ side: 'sell', status: 'filled', reason: 'atr_trailing_exit' });
+    expect(d(sell?.realizedPnlQuote ?? '0').lt(0)).toBe(true);
   });
 
-  it('re-pegs three times, then falls back to a market sell', async () => {
+  it('re-pegs three times, then falls back to a market sell preserving the original exit reason', async () => {
     const rig = await createRig();
     await enter(rig, ETH);
-    await rig.tick(ETH, '1000.00', '1000.05');
-    for (const price of ['997.00', '996.00', '995.00', '994.00']) {
+    await triggerTrailingExit(rig, ETH, 1120, 1050);
+    expect(rig.phase(ETH)).toBe('WORKING_SELL');
+    for (const price of ['1048.00', '1046.00', '1044.00']) {
       await rig.tick(ETH, price, d(price).plus('0.05').toFixed(2), 26_000);
       expect(rig.phase(ETH)).toBe('WORKING_SELL');
     }
-    await rig.tick(ETH, '993.00', '993.05', 26_000);
+    await rig.tick(ETH, '1042.00', '1042.05', 26_000);
     const last = rig.db.listOrders()[0];
-    expect(last).toMatchObject({ orderType: 'market', status: 'filled', isMaker: false });
+    expect(last).toMatchObject({
+      orderType: 'market',
+      status: 'filled',
+      isMaker: false,
+      reason: 'atr_trailing_exit',
+    });
     expect(d(last?.realizedPnlQuote ?? '0').gt(0)).toBe(true);
     expect(rig.db.listOrders().filter((o) => o.status === 'cancelled')).toHaveLength(4);
   });
@@ -124,14 +153,13 @@ describe('working orders', () => {
     const rig = await createRig();
     await enter(rig, ETH);
     const bought = rig.db.listOrders()[0]?.executedBaseAmount ?? '0';
-    await rig.tick(ETH, '1000.00', '1000.05');
-    await rig.tick(ETH, '997.00', '997.05');
+    await triggerTrailingExit(rig, ETH, 1120, 1050);
 
     const getOrder = rig.paper.getOrder.bind(rig.paper);
     vi.spyOn(rig.paper, 'getOrder').mockImplementation(async (id) => {
       const order = await getOrder(id);
       return order?.status === 'cancelled'
-        ? { ...order, executedBaseAmount: '0.05', averageFillPrice: '997.01', feeAmount: '0' }
+        ? { ...order, executedBaseAmount: '0.05', averageFillPrice: '1050.01', feeAmount: '0' }
         : order;
     });
     const market = vi.spyOn(rig.paper, 'placeMarketOrder');
@@ -155,15 +183,14 @@ describe('working orders', () => {
   it('restores the wallet, holdings and working orders after a restart', async () => {
     const first = await createRig();
     await enter(first, ETH);
-    await first.tick(ETH, '1000.00', '1000.05');
-    await first.tick(ETH, '997.00', '997.05');
+    await triggerTrailingExit(first, ETH, 1120, 1050);
     expect(first.phase(ETH)).toBe('WORKING_SELL');
     const held = first.strategy.getPairStates()[ETH]?.positionBaseSize;
 
-    const second = await createRig(config(), first.db);
-    second.feed.set(ETH, '997.00', '997.05');
+    const second = await createRig(config({ strategyParams: TEST_PARAMS }), first.db);
+    second.feed.set(ETH, '1050.00', '1050.05');
     await second.manager.recover();
-    expect(second.phase(ETH)).toBe('TRAILING_EXIT');
+    expect(second.phase(ETH)).toBe('HOLDING');
     expect(second.strategy.getPairStates()[ETH]?.positionBaseSize).toBe(held);
     expect(second.balance('ETH')).toBe(
       d(held ?? '0')
@@ -175,12 +202,10 @@ describe('working orders', () => {
 
   it('books an entry that filled while the server was down', async () => {
     const first = await createRig();
-    for (const price of ['1000.00', '1000.00', '1000.00', '975.00', '979.00']) {
-      await first.tick(ETH, price, d(price).plus('0.05').toFixed(2));
-    }
+    await triggerBreakoutBuy(first, ETH);
     expect(first.phase(ETH)).toBe('WORKING_BUY');
-    const second = await createRig(config(), first.db);
-    second.feed.set(ETH, '970.00', '970.05');
+    const second = await createRig(config({ strategyParams: TEST_PARAMS }), first.db);
+    second.feed.set(ETH, '1010.00', '1010.05');
     await second.paper.getTicker(ETH);
     await second.manager.recover();
     expect(second.phase(ETH)).toBe('HOLDING');
@@ -204,20 +229,18 @@ describe('working orders', () => {
 
   it('tracks a partially filled BUY that times out and cancels', async () => {
     const rig = await createRig();
-    for (const price of ['1000.00', '1000.00', '1000.00', '975.00', '979.00']) {
-      await rig.tick(ETH, price, d(price).plus('0.05').toFixed(2));
-    }
+    await triggerBreakoutBuy(rig, ETH);
     expect(rig.phase(ETH)).toBe('WORKING_BUY');
 
     const getOrder = rig.paper.getOrder.bind(rig.paper);
     vi.spyOn(rig.paper, 'getOrder').mockImplementation(async (id) => {
       const order = await getOrder(id);
       return order?.status === 'cancelled'
-        ? { ...order, executedBaseAmount: '0.04', averageFillPrice: '979.00', feeAmount: '0' }
+        ? { ...order, executedBaseAmount: '0.04', averageFillPrice: '1020.00', feeAmount: '0' }
         : order;
     });
 
-    await rig.tick(ETH, '980.00', '980.05', 41_000);
+    await rig.tick(ETH, '1025.00', '1025.05', 41_000);
     expect(rig.phase(ETH)).toBe('HOLDING');
     expect(rig.manager.positionCount()).toBe(1);
     expect(rig.strategy.getPairStates()[ETH]?.positionBaseSize).toBe('0.04');
@@ -226,8 +249,6 @@ describe('working orders', () => {
   it('escalates to a market sell after repeated immediate post-only exit rejections', async () => {
     const rig = await createRig();
     await enter(rig, ETH);
-    // Arm trailing take-profit at 1000.00
-    await rig.tick(ETH, '1000.00', '1000.05');
 
     const placeLimit = rig.paper.placeLimitOrder.bind(rig.paper);
     vi.spyOn(rig.paper, 'placeLimitOrder').mockImplementation(async (req) => {
@@ -242,36 +263,33 @@ describe('working orders', () => {
     });
     const marketSpy = vi.spyOn(rig.paper, 'placeMarketOrder');
 
-    // 3 ticks of immediate post-only rejections should escalate on the 4th tick to market sell.
-    await rig.tick(ETH, '997.00', '997.05');
-    await rig.tick(ETH, '996.50', '996.55');
-    await rig.tick(ETH, '996.00', '996.05');
+    // First rejection on candle close + 3 subsequent rejections escalate to market sell.
+    await triggerTrailingExit(rig, ETH, 1120, 1050);
+    const bars = rig.bars.get(ETH) ?? [];
+    await rig.closeCandle(ETH, '1d', bars, '1049.00', '1049.05');
+    await rig.closeCandle(ETH, '1d', bars, '1048.00', '1048.05');
     expect(marketSpy).toHaveBeenCalledTimes(0);
 
-    await rig.tick(ETH, '995.50', '995.55');
+    await rig.closeCandle(ETH, '1d', bars, '1047.00', '1047.05');
     expect(marketSpy).toHaveBeenCalledTimes(1);
     expect(rig.phase(ETH)).toBe('WATCHING');
     expect(rig.db.listOrders()[0]).toMatchObject({
       side: 'sell',
       orderType: 'market',
       status: 'filled',
-      reason: 'trailing_take_profit',
+      reason: 'atr_trailing_exit',
     });
   });
 
   it('routes orphaned unfinished strategy orders into working orders during crash recovery', async () => {
     const first = await createRig();
-    for (const price of ['1000.00', '1000.00', '1000.00', '975.00', '979.00']) {
-      await first.tick(ETH, price, d(price).plus('0.05').toFixed(2));
-    }
+    await triggerBreakoutBuy(first, ETH);
     expect(first.phase(ETH)).toBe('WORKING_BUY');
-    // Simulate crash where strategy_positions lost the row while orders_log kept the open strategy order.
     first.db.deletePosition('dry_run', ETH);
 
-    const second = await createRig(config(), first.db);
-    second.feed.set(ETH, '985.00', '985.05');
+    const second = await createRig(config({ strategyParams: TEST_PARAMS }), first.db);
+    second.feed.set(ETH, '1025.00', '1025.05');
     await second.manager.recover();
-    // Should be cancelled as a strategy working order (not left open).
     expect(await second.paper.getActiveOrders()).toEqual([]);
     expect(second.db.listOrders()[0]?.status).toBe('cancelled');
   });
@@ -280,8 +298,7 @@ describe('working orders', () => {
     const rig = await createRig();
     await enter(rig, ETH);
     const bought = rig.db.listOrders()[0]?.executedBaseAmount;
-    await rig.tick(ETH, '1000.00', '1000.05');
-    await rig.tick(ETH, '997.00', '997.05');
+    await triggerTrailingExit(rig, ETH, 1120, 1050);
     expect(rig.phase(ETH)).toBe('WORKING_SELL');
 
     const order = await rig.manager.closePosition(ETH, () => rig.paper.getTicker(ETH));
@@ -302,13 +319,12 @@ describe('working orders', () => {
   it('returns the resting sell when it filled before the close', async () => {
     const rig = await createRig();
     await enter(rig, ETH);
-    await rig.tick(ETH, '1000.00', '1000.05');
-    await rig.tick(ETH, '997.00', '997.05');
-    rig.feed.set(ETH, '998.00', '998.05');
+    await triggerTrailingExit(rig, ETH, 1120, 1050);
+    rig.feed.set(ETH, '1052.00', '1052.05');
     await rig.paper.getTicker(ETH);
     const market = vi.spyOn(rig.paper, 'placeMarketOrder');
     const order = await rig.manager.closePosition(ETH, () => rig.paper.getTicker(ETH));
-    expect(order).toMatchObject({ status: 'filled', reason: 'trailing_take_profit' });
+    expect(order).toMatchObject({ status: 'filled', reason: 'atr_trailing_exit' });
     expect(market).not.toHaveBeenCalled();
     expect(rig.balance('ETH')).toBe('2');
   });
@@ -316,8 +332,7 @@ describe('working orders', () => {
   it('refuses to close while the working order may still fill', async () => {
     const rig = await createRig();
     await enter(rig, ETH);
-    await rig.tick(ETH, '1000.00', '1000.05');
-    await rig.tick(ETH, '997.00', '997.05');
+    await triggerTrailingExit(rig, ETH, 1120, 1050);
     vi.spyOn(rig.paper, 'cancelOrder').mockRejectedValue(new Error('offline'));
     const market = vi.spyOn(rig.paper, 'placeMarketOrder');
     await expect(
@@ -350,9 +365,7 @@ describe('working orders', () => {
 
   it('cancels a working entry by its exchange id', async () => {
     const rig = await createRig();
-    for (const price of ['1000.00', '1000.00', '1000.00', '975.00', '979.00']) {
-      await rig.tick(ETH, price, d(price).plus('0.05').toFixed(2));
-    }
+    await triggerBreakoutBuy(rig, ETH);
     const id = rig.db.listOrders()[0]?.exchangeOrderId ?? '';
     expect(await rig.manager.cancelById(id)).toMatchObject({ status: 'cancelled' });
     expect(await rig.manager.cancelById(id)).toBeNull();
@@ -374,7 +387,7 @@ describe('working orders', () => {
     });
     first.db.saveOrder({ ...placed, triggerSource: 'manual_ui' });
 
-    const second = await createRig(config(), first.db);
+    const second = await createRig(config({ strategyParams: TEST_PARAMS }), first.db);
     second.feed.set(ETH, '1000.00', '1000.05');
     const cancel = vi.spyOn(second.paper, 'cancelOrder').mockRejectedValue(new Error('offline'));
     await second.manager.recover();

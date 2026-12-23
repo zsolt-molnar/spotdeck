@@ -10,7 +10,9 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "generate-keys": "tsx scripts/generate-keys.ts",
-    "quant:report": "tsx scripts/quant-report.ts"
+    "quant:report": "tsx scripts/quant-report.ts",
+    "backtest": "tsx scripts/backtest.ts",
+    "backtest:fetch": "tsx scripts/backtest-fetch.ts"
   },
   "dependencies": {
     "@fastify/cors": "^11.0.1",

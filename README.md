@@ -37,6 +37,7 @@ flowchart LR
 | --- | --- |
 | `orders_log` | Order ledger, including fees and realized P&L; never pruned |
 | `strategy_positions` | Open strategy holdings and working orders, per mode |
+| `historical_candles` | Cached closed `4h` and `1d` candles for immediate strategy warm-up across restarts |
 | `price_ticks`, `risk_rejections` | Prices and blocked orders; pruned after 14 days |
 | `runtime_settings`, `paper_state` | Saved UI settings (shared by paper and live); paper wallet and orders |
 
@@ -130,32 +131,27 @@ The next tick is scheduled `pollIntervalMs` (default `5000`) after the previous 
 
 The **watchlist** decides what is traded. The **chart pair** affects only the chart and the market condition advice. Removing a pair from the watchlist stops new entries, but an open position keeps its exits.
 
-### Regime strategies
+### Candle-driven strategies
 
-SpotDeck ships **3 spot-only regime strategies**. Each pair tracks its own state and at most one open position, and switching strategies via **Apply** (`POST /api/config`) cancels working strategy orders and transfers open `strategy_positions` (including `trailingPeak`) to the new strategy so stops and exits remain active.
+SpotDeck ships **3 spot-only, candle-driven positive-asymmetry strategies** fed by `CandleFeedService` (`4h` and `1d` closed bars cached in SQLite `historical_candles` — strictly zero intra-bar repainting). Each pair tracks its own state and at most one open position, and switching strategies via **Apply** (`POST /api/config`) cancels working strategy orders and transfers open `strategy_positions` to the new strategy.
 
-| Strategy | Regime fit | Entry mechanics | Exit mechanics |
+| Strategy | Timeframe | Entry mechanics | Exit mechanics |
 | --- | --- | --- | --- |
-| `threshold_dip` | Neutral / choppy | Arms `ARMED_DIP` when `ask` drops `dipPct` below the `lookbackMinutes` mid-price peak (3+ ticks), buys when `ask` rebounds `reboundConfirmPct` off `localTrough` while still discounted | Fee-aware `takeProfitPct` arms `TRAILING_EXIT`, sells on `trailDropPct` pullback; market `stopLossPct` and optional losing-position `maxHoldMinutes` time-stop |
-| `bull_momentum` | Bullish trend | Warms up `Decimal` `fastEMA` (`fastEmaTicks`) and `slowEMA` (`slowEmaTicks`); buys only when `fastEMA > slowEMA` **and** `ask >= rollingHigh * (1 + breakoutBufferPct / 100)` over prior `breakoutLookbackMinutes` ticks | Fee-aware `takeProfitPct` + wider `trailDropPct` trailing exit; market `stopLossPct` and optional `maxHoldMinutes` time-stop |
-| `bear_capitulation` | Bearish / defensive cash | Stays in cash until `ask` flushes `flushDropPct` below the `lookbackMinutes` peak; resets `stabilizeCount` on every new low (falling-knife guard) and buys only after `stabilizeTicks` consecutive non-new-low ticks plus `reboundConfirmPct` bounce | Tight market `stopLossPct`, fee-aware `takeProfitPct` + `trailDropPct` bounce exit, and **mandatory** `maxHoldMinutes` (`>= 1`) market time-stop so holdings never stagnate in a downtrend |
+| `daily_trend_breakout` | `1d` | Buys when daily close breaks strictly above the prior `breakoutDays` Donchian high | Tracks `highestCloseSinceEntry`; sells when daily close drops below `highestCloseSinceEntry - atrExitMultiple * ATR(atrPeriod)`; optional live `hardStopPct` emergency stop |
+| `daily_ma_trend` | `1d` | `ema_cross`: bullish `fastPeriod`/`slowPeriod` EMA crossover confirmed over `confirmCloses` daily closes; `price_vs_sma`: daily close above `SMA(slowPeriod)` | Exits to cash on bearish cross / close below SMA; optional live `atrStopMultiple` (14d ATR) protective stop |
+| `swing_pullback` | `1d` + `4h` | Arms (`ARMED`) only when `1d` close > `EMA(trendEmaDays)`; on `4h` close, buys after a pullback `>= pullbackAtrMultiple * ATR(4h)` from prior swing high plus a bullish reversal close | Locks entry-time `targetAtrMultiple * ATR` take-profit and `stopAtrMultiple * ATR` stop-loss, plus `maxHoldHours` time-stop |
 
 ```mermaid
 stateDiagram-v2
   [*] --> WATCHING
-  WATCHING --> ARMED_DIP: dipPct / flushDropPct hit (dip & bear)
-  ARMED_DIP --> WATCHING: recovered without an entry
-  ARMED_DIP --> HOLDING: rebound (and stabilizeTicks) confirmed, buy filled
-  WATCHING --> HOLDING: fastEMA > slowEMA breakout filled (bull_momentum)
-  HOLDING --> TRAILING_EXIT: bid reaches the target
-  TRAILING_EXIT --> HOLDING: bid below the no-loss floor
-  TRAILING_EXIT --> WATCHING: trailing exit or stop filled
-  HOLDING --> WATCHING: stop-loss or time-stop filled
+  WATCHING --> ARMED: 1d close > EMA(trendEmaDays) (swing_pullback)
+  ARMED --> WATCHING: 1d close <= EMA(trendEmaDays)
+  WATCHING --> HOLDING: breakout / MA signal filled
+  ARMED --> HOLDING: 4h pullback + reversal filled
+  HOLDING --> WATCHING: ATR trail, MA exit, TP, SL, or time-stop filled
 ```
 
 While an order is open, the deck shows `WORKING_BUY` or `WORKING_SELL`. State follows confirmed fills, never sent signals, and sells always submit the exact `executedBaseAmount` (`amountType: 'base'`).
-
-The fee allowance is 0.10% in `maker_prefer` mode and twice the taker fee in `market_only` mode. Target and floors also never go below the position's real cost after fees.
 
 ### Market condition advice
 
@@ -165,12 +161,12 @@ Rules are checked from top to bottom, and the first match wins:
 
 | Regime | Condition | Recommends |
 | --- | --- | --- |
-| `bearish_flush` | EMA20 < EMA50, and at least 3.5% below the 24h high or down 3.5% in 24h | `bear_capitulation` + `deep_flush`, or `defensive_bounce` if the 24h range is under 5% |
-| `bullish` | EMA20 > EMA50, up more than 0.4% in 6h, at most 1.5% below the 24h high | `bull_momentum` + `bull_breakout`, or `bull_pullback` if more than 0.75% below the high |
-| `low_vol` | 24h range under 1.2% and EMAs within 0.3% | `threshold_dip` + `balanced_24h` |
-| `choppy` | Anything else | `threshold_dip` + `choppy_range`, or `balanced_24h` if the 24h range is over 3.5% |
+| `bearish_flush` | EMA20 < EMA50, and at least 3.5% below the 24h high or down 3.5% in 24h | `daily_ma_trend` + `sma_50_filter` (stays in cash below SMA50) |
+| `bullish` | EMA20 > EMA50, up more than 0.4% in 6h, at most 1.5% below the 24h high | `daily_trend_breakout` + `slow_40d`, or `standard_20d` if more than 0.75% below the high |
+| `low_vol` | 24h range under 1.2% and EMAs within 0.3% | `daily_ma_trend` + `ema_20_50` |
+| `choppy` | Anything else | `swing_pullback` + `deep_swing_4h` |
 
-- A slow downtrend that has not dropped 3.5% usually counts as `choppy`. The card then warns that dip buys go against the trend.
+- A slow downtrend that has not dropped 3.5% usually counts as `choppy`; `swing_pullback` stays unarmed whenever daily close is below `EMA(50)`.
 - The advice covers one pair, but **Apply** affects the whole watchlist. Loading also resets the watchlist, spread and cooldown to the preset's values; order size and daily loss stay yours.
 
 `GET /api/market-regime?pair=BTC/USD` returns the same result. `pair` is optional, defaults to `BTC/USD` and must be quoted in USD. Results are cached for 120 seconds per pair. It returns `503` when candles cannot be loaded, there are fewer than 50, or the newest is over an hour old.
@@ -182,8 +178,8 @@ SpotDeck assumes Revolut X charges **0% maker** and **0.09% taker** (`estimatedT
 | Order | Type | If it does not fill |
 | --- | --- | --- |
 | Entry | Post-only limit | Cancelled after `makerEntryTimeoutSec`; never becomes a market buy. A partial fill becomes the position |
-| Profit exit | Post-only limit | Repriced every `makerExitTimeoutSec`, up to 3 times, then `MARKET`. Goes to `MARKET` at once near breakeven |
-| Stop-loss, time-stop | `MARKET` | Any working exit is cancelled first when the stop is hit |
+| Signal exit (ATR trail, MA cross, TP) | Post-only limit | Repriced every `makerExitTimeoutSec`, up to 3 times, then `MARKET` |
+| Protective stop-loss, time-stop | `MARKET` | Any working exit is cancelled first when the stop is hit |
 
 - Limits are placed one price tick inside the opposite side of the book, or at the best bid or ask when there is no room.
 - A cancelled order is read back before it is replaced, because it may have filled first.
@@ -192,21 +188,19 @@ SpotDeck assumes Revolut X charges **0% maker** and **0.09% taker** (`estimatedT
 
 ### Presets
 
-From `packages/shared/src/presets.ts`, grouped by strategy. Every preset satisfies `takeProfitPct - trailDropPct > 0.38%` and clears worst-case round-trip taker fees plus its spread limit. All thresholds are percentages unless marked.
+From `packages/shared/src/presets.ts`, grouped by strategy.
 
-| Strategy | Preset | Use when | Entry thresholds | Take profit | Trail | Stop | Max hold | Max spread | Cooldown | Entry / exit timeout |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `threshold_dip` | **Smoke 1-2h** (`smoke_test`) | Paper verification | Lookback 30m, Dip 0.75, Rebound 0.15 | 0.55 | 0.15 | 1.2 | user | 0.15 | 30 s | 35 / 25 s |
-| `threshold_dip` | **Choppy** (`choppy_range`) | Sideways range | Lookback 45m, Dip 1.25, Rebound 0.20 | 0.75 | 0.20 | 1.75 | user | 0.20 | 45 s | 35 / 25 s |
-| `threshold_dip` | **Balanced 24h+** (`balanced_24h`, default) | Mixed / unattended | Lookback 60m, Dip 2.0, Rebound 0.30 | 1.15 | 0.25 | 2.5 | user | 0.25 | 60 s | 40 / 25 s |
-| `bull_momentum` | **Bull Breakout** (`bull_breakout`, default) | Strong uptrend | EMA 12/36, Breakout 30m, Buffer 0.15 | 1.8 | 0.55 | 2.2 | user | 0.25 | 60 s | 30 / 30 s |
-| `bull_momentum` | **Bull Pullback** (`bull_pullback`) | Steady uptrend | EMA 10/30, Breakout 20m, Buffer 0.05 | 1.35 | 0.35 | 2.0 | user | 0.25 | 45 s | 30 / 25 s |
-| `bear_capitulation` | **Deep Flush** (`deep_flush`, default) | Sharp bear sell-off | Lookback 120m, Flush 4.0, Stabilize 4 ticks, Rebound 0.50 | 1.6 | 0.35 | 2.5 | 120 min | 0.35 | 120 s | 45 / 30 s |
-| `bear_capitulation` | **Defensive Bounce** (`defensive_bounce`) | Cautious bear bounce | Lookback 90m, Flush 3.2, Stabilize 5 ticks, Rebound 0.45 | 1.1 | 0.25 | 1.8 | 60 min | 0.25 | 90 s | 40 / 25 s |
+| Strategy | Preset | Use when | Key parameters | Max spread | Cooldown |
+| --- | --- | --- | --- | --- | --- |
+| `daily_trend_breakout` | **Standard 20d** (`standard_20d`, default) | General trend riding | 20d breakout, 14d ATR, 3.0x ATR exit, hard stop off | 0.25% | 60 s |
+| `daily_trend_breakout` | **Slow 40d** (`slow_40d`) | Major macro cycles | 40d breakout, 14d ATR, 3.0x ATR exit, hard stop off | 0.25% | 60 s |
+| `daily_ma_trend` | **EMA 20/50 Cross** (`ema_20_50`, default) | Clean trend swings | EMA 20/50 crossover, 1 confirm close, ATR stop off | 0.25% | 60 s |
+| `daily_ma_trend` | **SMA 50 Filter** (`sma_50_filter`) | Defensive regime filter | Close vs SMA 50, 1 confirm close, ATR stop off | 0.25% | 60 s |
+| `swing_pullback` | **Deep Swing 4h** (`deep_swing_4h`, default) | Deeper high-vol pullbacks | 50d EMA filter, 14-bar 4h ATR, 2.8x pull / 1.5x SL / 3.5x TP, 72h max hold | 0.30% | 90 s |
 
 - Switching strategies in the deck auto-loads that strategy's default preset into the draft form. Press **Apply** to activate it.
 - All automatic presets set the watchlist to `BTC/USD`, `ETH/USD`, `SOL/USD` and use `maker_prefer`.
-- Order size, daily loss, open position limit and poll interval always keep your values (`maxHoldMinutes` is also kept for `threshold_dip` and `bull_momentum`, while `bear_capitulation` presets set a mandatory anti-baghold time-stop).
+- Order size, daily loss, open position limit and poll interval always keep your values.
 
 ## 4. Risk Gates & Safety Controls
 
@@ -267,6 +261,8 @@ Run from the repo root.
 | `npm run check` | Biome lint and format check (does not cover Markdown) |
 | `npm run format` | Biome with fixes |
 | `npm run quant:report` | Read-only trade report |
+| `npm run backtest:fetch` | Download 2 years (`--days=730`) of `1d` & `4h` candles for backtests |
+| `npm run backtest` | Test presets on cached `1d` & `4h` candles |
 | `npm run ai:sync` | Update tool folders from `.ai/` |
 | `npm run ai:check` | Fail if they are out of date |
 | `npm run generate-keys` | New Ed25519 key pair; **overwrites the old one** |
@@ -291,6 +287,34 @@ npm run --silent quant:report -- --json > report.json
 | Entry timeout % | Maker entries cancelled without a fill, including those cancelled by a pause or stop |
 
 The report also labels the sample: fewer than 15 closed strategy trades is `structural_only`, which is too few to tune settings. For a guided review, use `/review-trades`.
+
+### Backtest
+
+Replays the presets through the real strategy (`onCandleClose`), risk, and order code with next-bar-open maker/taker fill simulation (strictly zero lookahead). It needs no API key and never touches the trading database.
+
+```bash
+npm run backtest:fetch                                                # downloads 730 days of 1d + 4h candles (~30s)
+npm run backtest:fetch -- --interval=1440 --days=730                  # daily candles only
+npm run backtest:fetch -- --interval=240 --days=730                   # 4h candles only
+npm run backtest                                                      # all presets and pairs over 730 days
+npm run backtest -- --preset=standard_20d --pair=BTC/USD
+npm run --silent backtest -- --json > backtest.json
+```
+
+Other options: `--strategy`, `--interval=auto|1440|240`, `--days` (default `730`), `--spread-pct` (default `0.05`) and `--taker-only`.
+
+The first 70% of the window is in-sample (IS) and the last 30% out-of-sample (OOS). Presets are ranked by OOS results. Percentages are relative to deployed capital: order size times number of pairs.
+
+| Flag | Meaning |
+| --- | --- |
+| `OVERFIT_OOS` | Profitable in-sample, but not out-of-sample |
+| `NEGATIVE_EXPECTANCY` | The average trade loses money, or profit factor is below 1.15 |
+| `FEE_DRAG` | Fees exceed 30% of gross profit, or fewer than 60% of fills are makers |
+| `KNIFE_CATCHING` | More than 40% of exits are stop-losses, or drawdown exceeds 12% |
+| `LOW_SAMPLE` | Fewer than 15 closed trades |
+| `UNDERPERFORMS_HOLD` | `daily_trend_breakout` or `daily_ma_trend` earns less than half of buy-and-hold at a similar drawdown |
+
+Read results with care: prices come from Coinbase (`1d` native, `4h` aggregated from `1h`) as a proxy for Revolut X, and maker fills ignore order-book queue position. `--taker-only` gives a more cautious comparison. For guided tuning, use `/quant-backtest`.
 
 ### Troubleshooting
 
@@ -347,7 +371,7 @@ Rules and `trading-quant-specialist` are generated files; the rest are symlinks.
 | Skills for | Names |
 | --- | --- |
 | Operations | `review-trades`, `debug-execution`, `db-hygiene`, `ledger-reconciliation`, `secrets-and-rollback`, `deploy-hardening`, `alerts-and-webhooks` |
-| Trading logic | `create-trading-strategy`, `strategy-backtester`, `risk-policy-builder` |
+| Trading logic | `create-trading-strategy`, `quant-backtest`, `strategy-backtester`, `risk-policy-builder` |
 | Exchanges | `add-exchange-provider`, `exchange-adapter-scaffolder`, `revolut-x-protocol` |
 | Code and quality | `adapt-code`, `api-ws-contract-sync`, `ui-terminal-components`, `testing-and-verification`, `daily-gate` |
 

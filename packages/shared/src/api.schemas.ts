@@ -1,17 +1,23 @@
 import { z } from 'zod';
 import type {
-  BearCapitulationParams,
-  BullMomentumParams,
+  DailyMaTrendParams,
+  DailyTrendBreakoutParams,
   MarketRegimeSnapshot,
   RuntimeConfig,
   StrategyName,
-  ThresholdDipParams,
+  SwingPullbackParams,
 } from './domain.js';
 
 export const orderTypeSchema = z.enum(['market', 'limit']);
 export const executionModeSchema = z.enum(['maker_prefer', 'market_only']);
 export const engineControlSchema = z.enum(['start', 'pause', 'stop']);
-export const strategyNameSchema = z.enum(['threshold_dip', 'bull_momentum', 'bear_capitulation']);
+export const candleTimeframeSchema = z.enum(['4h', '1d']);
+export const strategyNameSchema = z.enum([
+  'daily_trend_breakout',
+  'daily_ma_trend',
+  'swing_pullback',
+]);
+export const maTrendModeSchema = z.enum(['ema_cross', 'price_vs_sma']);
 export const decimalString = z.string().regex(/^\d+(\.\d+)?$/, 'must be a non-negative decimal');
 export const signedDecimalString = z.string().regex(/^-?\d+(\.\d+)?$/, 'must be a decimal');
 const positiveDecimalString = decimalString.refine((v) => /[1-9]/.test(v), 'must be above 0');
@@ -56,6 +62,7 @@ export const engineControlBodySchema = z.object({
 export const MIN_MAKER_TIMEOUT_SEC = 10;
 /** Upper bound for the `maxSpreadPct` risk gate. */
 export const MAX_SPREAD_PCT_LIMIT = '5';
+const MAX_ATR_MULTIPLE = 20;
 
 const commonExecutionFields = {
   executionMode: executionModeSchema.default('maker_prefer'),
@@ -68,115 +75,95 @@ function addIssue(ctx: z.RefinementCtx, path: string, message: string): void {
   ctx.addIssue({ code: z.ZodIssueCode.custom, path: [path], message });
 }
 
-function refineCommonExitBounds(
-  p: { trailDropPct: string; stopLossPct: string; estimatedTakerFeeBps: string },
-  ctx: z.RefinementCtx,
-): void {
-  for (const key of ['trailDropPct', 'stopLossPct'] as const) {
-    if (Number(p[key]) >= 100) {
-      addIssue(ctx, key, 'must be below 100');
-    }
-  }
+function refineFeeBps(p: { estimatedTakerFeeBps: string }, ctx: z.RefinementCtx): void {
   if (Number(p.estimatedTakerFeeBps) >= 1000) {
     addIssue(ctx, 'estimatedTakerFeeBps', 'must be below 1000');
   }
 }
 
-const thresholdDipParamFields = z.object({
+const dailyTrendBreakoutParamFields = z.object({
   ...commonExecutionFields,
-  lookbackMinutes: z.number().int().min(1).max(1440).default(60),
-  dipPct: positiveDecimalString.default('2.0'),
-  reboundConfirmPct: positiveDecimalString.default('0.30'),
-  takeProfitPct: positiveDecimalString.default('1.1'),
-  trailDropPct: positiveDecimalString.default('0.25'),
-  stopLossPct: decimalString.default('2.5'),
-  maxHoldMinutes: z.number().int().min(0).default(0),
+  breakoutDays: z.number().int().min(2).max(200).default(20),
+  atrPeriod: z.number().int().min(2).max(100).default(14),
+  atrExitMultiple: positiveDecimalString.default('3.0'),
+  hardStopPct: decimalString.default('0'),
 });
 
-/** Percentages are compared as numbers here only to validate bounds, never to price orders. */
-export const thresholdDipParamsSchema = thresholdDipParamFields.superRefine((p, ctx) => {
-  if (Number(p.dipPct) < 0.25) {
-    addIssue(ctx, 'dipPct', 'must be at least 0.25');
-  }
-  if (Number(p.dipPct) >= 100) {
-    addIssue(ctx, 'dipPct', 'must be below 100');
-  }
-  if (Number(p.reboundConfirmPct) >= Number(p.dipPct)) {
-    addIssue(ctx, 'reboundConfirmPct', 'must be smaller than dipPct');
-  }
-  refineCommonExitBounds(p, ctx);
-});
+/** Bounds are checked as numbers here only for validation, never to price orders. */
+export const dailyTrendBreakoutParamsSchema = dailyTrendBreakoutParamFields.superRefine(
+  (p, ctx) => {
+    if (Number(p.atrExitMultiple) > MAX_ATR_MULTIPLE) {
+      addIssue(ctx, 'atrExitMultiple', `must be at most ${MAX_ATR_MULTIPLE}`);
+    }
+    if (Number(p.hardStopPct) >= 100) {
+      addIssue(ctx, 'hardStopPct', 'must be below 100');
+    }
+    refineFeeBps(p, ctx);
+  },
+);
 
-const bullMomentumParamFields = z.object({
+const dailyMaTrendParamFields = z.object({
   ...commonExecutionFields,
-  fastEmaTicks: z.number().int().min(2).max(500).default(12),
-  slowEmaTicks: z.number().int().min(3).max(2000).default(36),
-  breakoutLookbackMinutes: z.number().int().min(1).max(1440).default(30),
-  breakoutBufferPct: decimalString.default('0.15'),
-  takeProfitPct: positiveDecimalString.default('1.5'),
-  trailDropPct: positiveDecimalString.default('0.45'),
-  stopLossPct: decimalString.default('2.0'),
-  maxHoldMinutes: z.number().int().min(0).default(0),
+  mode: maTrendModeSchema.default('ema_cross'),
+  fastPeriod: z.number().int().min(2).max(200).default(20),
+  slowPeriod: z.number().int().min(3).max(400).default(50),
+  confirmCloses: z.number().int().min(1).max(10).default(1),
+  atrStopMultiple: decimalString.default('0'),
 });
 
-export const bullMomentumParamsSchema = bullMomentumParamFields.superRefine((p, ctx) => {
-  if (p.fastEmaTicks >= p.slowEmaTicks) {
-    addIssue(ctx, 'fastEmaTicks', 'must be smaller than slowEmaTicks');
+export const dailyMaTrendParamsSchema = dailyMaTrendParamFields.superRefine((p, ctx) => {
+  if (p.mode === 'ema_cross' && p.fastPeriod >= p.slowPeriod) {
+    addIssue(ctx, 'fastPeriod', 'must be smaller than slowPeriod');
   }
-  if (Number(p.breakoutBufferPct) >= 100) {
-    addIssue(ctx, 'breakoutBufferPct', 'must be below 100');
+  if (Number(p.atrStopMultiple) > MAX_ATR_MULTIPLE) {
+    addIssue(ctx, 'atrStopMultiple', `must be at most ${MAX_ATR_MULTIPLE}`);
   }
-  refineCommonExitBounds(p, ctx);
+  refineFeeBps(p, ctx);
 });
 
-const bearCapitulationParamFields = z.object({
+const swingPullbackParamFields = z.object({
   ...commonExecutionFields,
-  lookbackMinutes: z.number().int().min(1).max(1440).default(120),
-  flushDropPct: positiveDecimalString.default('4.0'),
-  stabilizeTicks: z.number().int().min(1).max(100).default(4),
-  reboundConfirmPct: positiveDecimalString.default('0.50'),
-  takeProfitPct: positiveDecimalString.default('1.4'),
-  trailDropPct: positiveDecimalString.default('0.30'),
-  stopLossPct: decimalString.default('2.2'),
-  /** Mandatory anti-baghold time-stop in bearish regimes. */
-  maxHoldMinutes: z.number().int().min(1).default(90),
+  trendEmaDays: z.number().int().min(5).max(300).default(50),
+  atrPeriod: z.number().int().min(2).max(100).default(14),
+  pullbackAtrMultiple: positiveDecimalString.default('2.0'),
+  stopAtrMultiple: positiveDecimalString.default('1.2'),
+  targetAtrMultiple: positiveDecimalString.default('2.5'),
+  maxHoldHours: z.number().int().min(0).max(720).default(72),
 });
 
-export const bearCapitulationParamsSchema = bearCapitulationParamFields.superRefine((p, ctx) => {
-  if (Number(p.flushDropPct) < 0.25) {
-    addIssue(ctx, 'flushDropPct', 'must be at least 0.25');
+export const swingPullbackParamsSchema = swingPullbackParamFields.superRefine((p, ctx) => {
+  for (const key of ['pullbackAtrMultiple', 'stopAtrMultiple', 'targetAtrMultiple'] as const) {
+    if (Number(p[key]) > MAX_ATR_MULTIPLE) {
+      addIssue(ctx, key, `must be at most ${MAX_ATR_MULTIPLE}`);
+    }
   }
-  if (Number(p.flushDropPct) >= 100) {
-    addIssue(ctx, 'flushDropPct', 'must be below 100');
-  }
-  if (Number(p.reboundConfirmPct) >= Number(p.flushDropPct)) {
-    addIssue(ctx, 'reboundConfirmPct', 'must be smaller than flushDropPct');
-  }
-  refineCommonExitBounds(p, ctx);
+  refineFeeBps(p, ctx);
 });
 
-export const strategyParamsSchema = thresholdDipParamsSchema;
+export const strategyParamsSchema = dailyTrendBreakoutParamsSchema;
 
-export const DEFAULT_THRESHOLD_DIP_PARAMS: ThresholdDipParams = thresholdDipParamsSchema.parse({});
-export const DEFAULT_BULL_MOMENTUM_PARAMS: BullMomentumParams = bullMomentumParamsSchema.parse({});
-export const DEFAULT_BEAR_CAPITULATION_PARAMS: BearCapitulationParams =
-  bearCapitulationParamsSchema.parse({});
-export const DEFAULT_STRATEGY_PARAMS = DEFAULT_THRESHOLD_DIP_PARAMS;
+export const DEFAULT_DAILY_TREND_BREAKOUT_PARAMS: DailyTrendBreakoutParams =
+  dailyTrendBreakoutParamsSchema.parse({});
+export const DEFAULT_DAILY_MA_TREND_PARAMS: DailyMaTrendParams = dailyMaTrendParamsSchema.parse({});
+export const DEFAULT_SWING_PULLBACK_PARAMS: SwingPullbackParams = swingPullbackParamsSchema.parse(
+  {},
+);
+export const DEFAULT_STRATEGY_PARAMS = DEFAULT_DAILY_TREND_BREAKOUT_PARAMS;
 
 export const DEFAULT_PARAMS_BY_STRATEGY = {
-  threshold_dip: DEFAULT_THRESHOLD_DIP_PARAMS,
-  bull_momentum: DEFAULT_BULL_MOMENTUM_PARAMS,
-  bear_capitulation: DEFAULT_BEAR_CAPITULATION_PARAMS,
+  daily_trend_breakout: DEFAULT_DAILY_TREND_BREAKOUT_PARAMS,
+  daily_ma_trend: DEFAULT_DAILY_MA_TREND_PARAMS,
+  swing_pullback: DEFAULT_SWING_PULLBACK_PARAMS,
 } as const;
 
 export function strategyParamsSchemaFor(strategyName: StrategyName) {
   switch (strategyName) {
-    case 'threshold_dip':
-      return thresholdDipParamsSchema;
-    case 'bull_momentum':
-      return bullMomentumParamsSchema;
-    case 'bear_capitulation':
-      return bearCapitulationParamsSchema;
+    case 'daily_trend_breakout':
+      return dailyTrendBreakoutParamsSchema;
+    case 'daily_ma_trend':
+      return dailyMaTrendParamsSchema;
+    case 'swing_pullback':
+      return swingPullbackParamsSchema;
   }
 }
 
@@ -184,7 +171,7 @@ export const DEFAULT_WATCH_PAIRS = ['BTC/USD', 'ETH/USD', 'SOL/USD'] as const;
 
 export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
   dryRun: true,
-  strategyId: 'threshold_dip',
+  strategyId: 'daily_trend_breakout',
   activePair: 'BTC/USD',
   watchPairs: [...DEFAULT_WATCH_PAIRS],
   maxOrderQuoteSize: '100',
@@ -198,22 +185,23 @@ export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
 
 export const strategyParamsPatchSchema = z.object({
   executionMode: executionModeSchema.optional(),
-  lookbackMinutes: z.number().int().optional(),
-  dipPct: decimalString.optional(),
-  reboundConfirmPct: decimalString.optional(),
-  fastEmaTicks: z.number().int().optional(),
-  slowEmaTicks: z.number().int().optional(),
-  breakoutLookbackMinutes: z.number().int().optional(),
-  breakoutBufferPct: decimalString.optional(),
-  flushDropPct: decimalString.optional(),
-  stabilizeTicks: z.number().int().optional(),
-  takeProfitPct: decimalString.optional(),
-  trailDropPct: decimalString.optional(),
-  stopLossPct: decimalString.optional(),
-  maxHoldMinutes: z.number().int().optional(),
   estimatedTakerFeeBps: decimalString.optional(),
   makerEntryTimeoutSec: z.number().int().optional(),
   makerExitTimeoutSec: z.number().int().optional(),
+  breakoutDays: z.number().int().optional(),
+  atrPeriod: z.number().int().optional(),
+  atrExitMultiple: decimalString.optional(),
+  hardStopPct: decimalString.optional(),
+  mode: maTrendModeSchema.optional(),
+  fastPeriod: z.number().int().optional(),
+  slowPeriod: z.number().int().optional(),
+  confirmCloses: z.number().int().optional(),
+  atrStopMultiple: decimalString.optional(),
+  trendEmaDays: z.number().int().optional(),
+  pullbackAtrMultiple: decimalString.optional(),
+  stopAtrMultiple: decimalString.optional(),
+  targetAtrMultiple: decimalString.optional(),
+  maxHoldHours: z.number().int().optional(),
 });
 
 export const runtimeConfigBodySchema = z.object({
@@ -254,13 +242,11 @@ export const marketRegimeQuerySchema = z.object({
 export const marketRegimeSchema = z.enum(['bullish', 'choppy', 'bearish_flush', 'low_vol']);
 
 export const presetKeySchema = z.enum([
-  'smoke_test',
-  'choppy_range',
-  'balanced_24h',
-  'bull_breakout',
-  'bull_pullback',
-  'deep_flush',
-  'defensive_bounce',
+  'standard_20d',
+  'slow_40d',
+  'ema_20_50',
+  'sma_50_filter',
+  'deep_swing_4h',
 ]);
 
 export const marketRegimeSnapshotSchema: z.ZodType<

@@ -86,12 +86,11 @@ function decide(m: Metrics): Verdict {
   const pct = (value: Decimal) => `${value.toFixed(2)}%`;
 
   if (m.emaSpread.lt(0) && (m.drawdown.gte('3.5') || m.change24h.lte('-3.5'))) {
-    const shallow = m.range24h.lt(5);
     return {
       regime: 'bearish_flush',
-      recommendedStrategy: 'bear_capitulation',
-      recommendedPreset: shallow ? 'defensive_bounce' : 'deep_flush',
-      summary: `Sell-off: ${pct(m.drawdown)} below the 24h high with EMA20 under EMA50. Stay in cash until it stabilizes.`,
+      recommendedStrategy: 'daily_ma_trend',
+      recommendedPreset: 'sma_50_filter',
+      summary: `Sell-off: ${pct(m.drawdown)} below the 24h high with EMA20 under EMA50. Stay in cash until daily close reclaims SMA50.`,
     };
   }
 
@@ -99,29 +98,29 @@ function decide(m: Metrics): Verdict {
     const pulledBack = m.drawdown.gt('0.75');
     return {
       regime: 'bullish',
-      recommendedStrategy: 'bull_momentum',
-      recommendedPreset: pulledBack ? 'bull_pullback' : 'bull_breakout',
-      summary: `Uptrend: up ${pct(m.slope6h)} in 6h and ${pct(m.drawdown)} below the 24h high.`,
+      recommendedStrategy: 'daily_trend_breakout',
+      recommendedPreset: pulledBack ? 'standard_20d' : 'slow_40d',
+      summary: `Uptrend: up ${pct(m.slope6h)} in 6h and ${pct(m.drawdown)} below the 24h high. Ride daily breakouts with an ATR trailing exit.`,
     };
   }
 
   if (m.range24h.lt('1.2') && m.emaSpread.abs().lt('0.3')) {
     return {
       regime: 'low_vol',
-      recommendedStrategy: 'threshold_dip',
-      recommendedPreset: 'balanced_24h',
-      summary: `Low volatility: only a ${pct(m.range24h)} range in 24h. Expect few fills.`,
+      recommendedStrategy: 'daily_ma_trend',
+      recommendedPreset: 'ema_20_50',
+      summary: `Low volatility: only a ${pct(m.range24h)} range in 24h. Wait for a confirmed daily EMA 20/50 trend.`,
     };
   }
 
   const falling = m.emaSpread.lt(0) && m.change24h.lt(0);
   return {
     regime: 'choppy',
-    recommendedStrategy: 'threshold_dip',
-    recommendedPreset: m.range24h.gt('3.5') ? 'balanced_24h' : 'choppy_range',
+    recommendedStrategy: 'swing_pullback',
+    recommendedPreset: 'deep_swing_4h',
     summary: falling
-      ? `Caution, drifting down: ${pct(m.change24h)} in 24h with EMA20 under EMA50. Dip buys go against the trend.`
-      : `No clear trend: a ${pct(m.range24h)} range in 24h suits buying dips.`,
+      ? `Caution, drifting down: ${pct(m.change24h)} in 24h with EMA20 under EMA50. Swing pullback stays unarmed while daily close is below EMA50.`
+      : `Mixed intraday action: a ${pct(m.range24h)} range in 24h suits waiting for 4h ATR pullbacks inside a daily uptrend.`,
   };
 }
 

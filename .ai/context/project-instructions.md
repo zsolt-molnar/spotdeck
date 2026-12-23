@@ -26,8 +26,10 @@ Primary exchange: **Revolut X** (`revolut_x`). Default mode: **paper / DRY_RUN**
 | `npm run build` | Build all packages |
 | `npm run generate-keys` | Generate Ed25519 PEM pair for Revolut X |
 | `npm run quant:report` | Read-only trade ledger report (add `-- --json` for JSON) |
+| `npm run backtest:fetch` | Download 2 years (`--days=730`) of `1d` & `4h` candles to `data/candles.sqlite` |
+| `npm run backtest` | Replay candle-driven presets on cached `1d`/`4h` candles and flag weaknesses (add `-- --json` for JSON) |
 
-To review trades or tune the strategy, use `/review-trades` or the `trading-quant-specialist` agent.
+To review trades or tune the strategy, use `/review-trades`, `/quant-backtest` or the `trading-quant-specialist` agent.
 
 ## Five Golden Invariants
 

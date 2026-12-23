@@ -37,6 +37,8 @@ interface PaperState {
 export interface PaperOptions {
   store?: PaperStateStore;
   paperTakerFeeBps?: string;
+  /** Replaces the system time in replays. */
+  clock?: () => number;
 }
 
 function isOpen(order: OrderResult): boolean {
@@ -53,6 +55,7 @@ export class PaperExchangeProvider implements IExchangeProvider {
   private orders = new Map<string, OrderResult>();
   private readonly store?: PaperStateStore;
   private readonly feeRate: Decimal;
+  private readonly clock: () => number;
 
   constructor(
     private readonly liveTickerSource: IExchangeProvider,
@@ -60,6 +63,7 @@ export class PaperExchangeProvider implements IExchangeProvider {
   ) {
     this.store = options.store;
     this.feeRate = d(options.paperTakerFeeBps ?? '9').div(10_000);
+    this.clock = options.clock ?? (() => Date.now());
   }
 
   async initialize(): Promise<void> {
@@ -168,7 +172,7 @@ export class PaperExchangeProvider implements IExchangeProvider {
     }
     const { currency, amount } = this.lockedFunds(order);
     this.adjust(currency, amount, d(0));
-    this.record({ ...order, status: 'cancelled', updatedAt: new Date().toISOString() });
+    this.record({ ...order, status: 'cancelled', updatedAt: this.nowIso() });
     return true;
   }
 
@@ -216,7 +220,7 @@ export class PaperExchangeProvider implements IExchangeProvider {
         averageFillPrice: order.limitPrice,
         feeAmount: '0',
         feeCurrency: pair.quote,
-        updatedAt: new Date().toISOString(),
+        updatedAt: this.nowIso(),
       });
     }
   }
@@ -287,7 +291,7 @@ export class PaperExchangeProvider implements IExchangeProvider {
   }
 
   private baseResult(order: MarketOrderRequest | LimitOrderRequest): OrderResult {
-    const now = new Date().toISOString();
+    const now = this.nowIso();
     const limitPrice = 'limitPrice' in order ? order.limitPrice : undefined;
     return {
       exchangeOrderId: `paper-${randomUUID()}`,
@@ -319,6 +323,10 @@ export class PaperExchangeProvider implements IExchangeProvider {
     }
     this.persist();
     return order;
+  }
+
+  private nowIso(): string {
+    return new Date(this.clock()).toISOString();
   }
 
   private persist(): void {

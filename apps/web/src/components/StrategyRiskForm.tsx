@@ -1,6 +1,7 @@
 import type {
   BotState,
   ExecutionMode,
+  MaTrendMode,
   RuntimeConfigBody,
   StrategyName,
   StrategyPairStateSnapshot,
@@ -12,27 +13,32 @@ import { useClosePosition, usePairs, useUpdateConfig } from '../hooks/useBotApi'
 import { formatPrice, formatSignedPct, toDecimal } from '../utils/format';
 import {
   type Form,
-  type PresetFields,
   defaultPresetForStrategy,
   findMatchingPreset,
   hasDraftChanges,
-  hasPoorRiskReward,
+  hasPoorAsymmetry,
   loadPresetIntoForm,
-  minNetProfitPct,
   presetsForStrategy,
+  rewardToRiskRatio,
   toForm,
 } from '../utils/strategy-presets';
 import { useLiveConfirm } from './LiveConfirm';
 import { type PairOption, WatchlistPicker, parsePair } from './WatchlistPicker';
 
 const DEFAULT_PAIRS = ['BTC/USD', 'ETH/USD', 'SOL/USD'] as const;
-/** Matches the server's allowance for maker exits that fall back to a market order. */
-const MAKER_FRICTION_PCT = '0.1';
 
 const STRATEGY_OPTIONS: ReadonlyArray<{ id: StrategyName; label: string }> = [
-  { id: 'threshold_dip', label: 'threshold_dip — Neutral / Choppy (Dip & Rebound)' },
-  { id: 'bull_momentum', label: 'bull_momentum — Bullish (EMA Trend Breakout)' },
-  { id: 'bear_capitulation', label: 'bear_capitulation — Bearish (Cash + Capitulation Bounce)' },
+  {
+    id: 'daily_trend_breakout',
+    label: 'daily_trend_breakout — 1d Donchian Breakout + ATR Trail',
+  },
+  { id: 'daily_ma_trend', label: 'daily_ma_trend — 1d EMA Cross / SMA Filter' },
+  { id: 'swing_pullback', label: 'swing_pullback — 4h ATR Pullback in 1d Uptrend' },
+];
+
+const MA_MODE_OPTIONS: ReadonlyArray<{ id: MaTrendMode; label: string }> = [
+  { id: 'ema_cross', label: 'EMA crossover' },
+  { id: 'price_vs_sma', label: 'Close vs SMA' },
 ];
 
 function parseNonNegInt(raw: string, label: string): number | string {
@@ -141,29 +147,31 @@ export function StrategyRiskForm({ state, strategy, draftRequest }: Props) {
   const statePairs = Object.entries(strategy?.pairs ?? {}).filter(
     ([pair, s]) => cfg?.watchPairs.includes(pair) || s.positionBaseSize !== undefined,
   );
+  const swingRatio =
+    form.strategyId === 'swing_pullback'
+      ? rewardToRiskRatio(form.targetAtrMultiple, form.stopAtrMultiple)
+      : null;
 
   const apply = () => {
     const baseInts: Record<string, number | string> = {
       maxOpenPositions: parseNonNegInt(form.maxOpenPositions, 'Max open positions'),
       cooldownSeconds: parseNonNegInt(form.cooldownSeconds, 'Pair cooldown'),
       pollIntervalMs: parseNonNegInt(form.pollIntervalMs, 'Poll (ms)'),
-      maxHoldMinutes: parseNonNegInt(form.maxHoldMinutes, 'Max hold min'),
       makerEntryTimeoutSec: parseNonNegInt(form.makerEntryTimeoutSec, 'Entry timeout (s)'),
       makerExitTimeoutSec: parseNonNegInt(form.makerExitTimeoutSec, 'Exit timeout (s)'),
     };
 
-    if (form.strategyId === 'threshold_dip') {
-      baseInts.lookbackMinutes = parseNonNegInt(form.lookbackMinutes, 'Lookback (min)');
-    } else if (form.strategyId === 'bull_momentum') {
-      baseInts.fastEmaTicks = parseNonNegInt(form.fastEmaTicks, 'Fast EMA (ticks)');
-      baseInts.slowEmaTicks = parseNonNegInt(form.slowEmaTicks, 'Slow EMA (ticks)');
-      baseInts.breakoutLookbackMinutes = parseNonNegInt(
-        form.breakoutLookbackMinutes,
-        'Breakout lookback (min)',
-      );
-    } else if (form.strategyId === 'bear_capitulation') {
-      baseInts.lookbackMinutes = parseNonNegInt(form.lookbackMinutes, 'Lookback (min)');
-      baseInts.stabilizeTicks = parseNonNegInt(form.stabilizeTicks, 'Stabilize ticks');
+    if (form.strategyId === 'daily_trend_breakout') {
+      baseInts.breakoutDays = parseNonNegInt(form.breakoutDays, 'Breakout days');
+      baseInts.atrPeriod = parseNonNegInt(form.atrPeriod, 'ATR period');
+    } else if (form.strategyId === 'daily_ma_trend') {
+      baseInts.fastPeriod = parseNonNegInt(form.fastPeriod, 'Fast period');
+      baseInts.slowPeriod = parseNonNegInt(form.slowPeriod, 'Slow period');
+      baseInts.confirmCloses = parseNonNegInt(form.confirmCloses, 'Confirm closes');
+    } else if (form.strategyId === 'swing_pullback') {
+      baseInts.trendEmaDays = parseNonNegInt(form.trendEmaDays, 'Trend EMA (days)');
+      baseInts.atrPeriod = parseNonNegInt(form.atrPeriod, 'ATR period');
+      baseInts.maxHoldHours = parseNonNegInt(form.maxHoldHours, 'Max hold (hours)');
     }
 
     const firstErr = Object.values(baseInts).find((v): v is string => typeof v === 'string');
@@ -186,36 +194,37 @@ export function StrategyRiskForm({ state, strategy, draftRequest }: Props) {
 
     const commonParams = {
       executionMode: form.executionMode,
-      takeProfitPct: form.takeProfitPct,
-      trailDropPct: form.trailDropPct,
-      stopLossPct: form.stopLossPct,
-      maxHoldMinutes: baseInts.maxHoldMinutes as number,
       estimatedTakerFeeBps: form.estimatedTakerFeeBps,
       makerEntryTimeoutSec: baseInts.makerEntryTimeoutSec as number,
       makerExitTimeoutSec: baseInts.makerExitTimeoutSec as number,
     };
-    if (form.strategyId === 'threshold_dip') {
+
+    if (form.strategyId === 'daily_trend_breakout') {
       payload.strategyParams = {
         ...commonParams,
-        lookbackMinutes: baseInts.lookbackMinutes as number,
-        dipPct: form.dipPct,
-        reboundConfirmPct: form.reboundConfirmPct,
+        breakoutDays: baseInts.breakoutDays as number,
+        atrPeriod: baseInts.atrPeriod as number,
+        atrExitMultiple: form.atrExitMultiple,
+        hardStopPct: form.hardStopPct,
       };
-    } else if (form.strategyId === 'bull_momentum') {
+    } else if (form.strategyId === 'daily_ma_trend') {
       payload.strategyParams = {
         ...commonParams,
-        fastEmaTicks: baseInts.fastEmaTicks as number,
-        slowEmaTicks: baseInts.slowEmaTicks as number,
-        breakoutLookbackMinutes: baseInts.breakoutLookbackMinutes as number,
-        breakoutBufferPct: form.breakoutBufferPct,
+        mode: form.mode,
+        fastPeriod: baseInts.fastPeriod as number,
+        slowPeriod: baseInts.slowPeriod as number,
+        confirmCloses: baseInts.confirmCloses as number,
+        atrStopMultiple: form.atrStopMultiple,
       };
-    } else if (form.strategyId === 'bear_capitulation') {
+    } else if (form.strategyId === 'swing_pullback') {
       payload.strategyParams = {
         ...commonParams,
-        lookbackMinutes: baseInts.lookbackMinutes as number,
-        flushDropPct: form.flushDropPct,
-        stabilizeTicks: baseInts.stabilizeTicks as number,
-        reboundConfirmPct: form.reboundConfirmPct,
+        trendEmaDays: baseInts.trendEmaDays as number,
+        atrPeriod: baseInts.atrPeriod as number,
+        pullbackAtrMultiple: form.pullbackAtrMultiple,
+        stopAtrMultiple: form.stopAtrMultiple,
+        targetAtrMultiple: form.targetAtrMultiple,
+        maxHoldHours: baseInts.maxHoldHours as number,
       };
     }
 
@@ -286,7 +295,12 @@ export function StrategyRiskForm({ state, strategy, draftRequest }: Props) {
         </select>
       </label>
 
-      <PresetBar presets={visiblePresets} active={activePreset} form={form} onSelect={loadPreset} />
+      <PresetBar
+        presets={visiblePresets}
+        active={activePreset}
+        swingRatio={swingRatio?.toFixed(2)}
+        onSelect={loadPreset}
+      />
 
       <WatchlistPicker
         universe={pairUniverse}
@@ -317,61 +331,59 @@ export function StrategyRiskForm({ state, strategy, draftRequest }: Props) {
             </button>
           ))}
         </div>
-        <FeeCallout
-          maker={maker}
-          feeBps={form.estimatedTakerFeeBps}
-          takeProfitPct={form.takeProfitPct}
-        />
-      </Group>
-
-      {form.strategyId === 'threshold_dip' && (
-        <Group title="Dip entry">
-          {field('Lookback (min)', 'lookbackMinutes')}
-          {field('Dip %', 'dipPct')}
-          {field('Rebound %', 'reboundConfirmPct')}
-          {maker && field('Entry timeout (s)', 'makerEntryTimeoutSec')}
-        </Group>
-      )}
-
-      {form.strategyId === 'bull_momentum' && (
-        <Group title="EMA breakout entry">
-          {field('Fast EMA (ticks)', 'fastEmaTicks')}
-          {field('Slow EMA (ticks)', 'slowEmaTicks')}
-          {field('Breakout lookback (min)', 'breakoutLookbackMinutes')}
-          {field('Breakout buffer %', 'breakoutBufferPct')}
-          {maker && field('Entry timeout (s)', 'makerEntryTimeoutSec')}
-        </Group>
-      )}
-
-      {form.strategyId === 'bear_capitulation' && (
-        <Group title="Capitulation entry">
-          {field('Lookback (min)', 'lookbackMinutes')}
-          {field('Flush drop %', 'flushDropPct')}
-          {field('Stabilize ticks', 'stabilizeTicks')}
-          {field('Rebound %', 'reboundConfirmPct')}
-          {maker && field('Entry timeout (s)', 'makerEntryTimeoutSec')}
-        </Group>
-      )}
-
-      <Group title="Profit and stop exit">
-        {field('Take profit % (net)', 'takeProfitPct')}
-        {field('Trail drop %', 'trailDropPct')}
-        {field('Stop loss % (0 = off)', 'stopLossPct')}
-        {field(
-          form.strategyId === 'bear_capitulation'
-            ? 'Max hold min (min 1)'
-            : 'Max hold min (0 = off)',
-          'maxHoldMinutes',
-        )}
+        <FeeCallout maker={maker} feeBps={form.estimatedTakerFeeBps} />
+        {maker && field('Entry timeout (s)', 'makerEntryTimeoutSec')}
         {maker && field('Exit timeout (s)', 'makerExitTimeoutSec')}
         {field('Taker fee (bps)', 'estimatedTakerFeeBps')}
-        {hasPoorRiskReward(form.takeProfitPct, form.stopLossPct) && (
-          <Warning>
-            Low reward for the risk: take profit is under 35% of the stop loss, so one stop can
-            erase about three or more wins.
-          </Warning>
-        )}
       </Group>
+
+      {form.strategyId === 'daily_trend_breakout' && (
+        <Group title="Daily Donchian breakout (1d)">
+          {field('Breakout days', 'breakoutDays')}
+          {field('ATR period', 'atrPeriod')}
+          {field('ATR exit multiple', 'atrExitMultiple')}
+          {field('Hard stop % (0 = off)', 'hardStopPct')}
+        </Group>
+      )}
+
+      {form.strategyId === 'daily_ma_trend' && (
+        <Group title="Daily MA trend (1d)">
+          <label className="col-span-2 block text-xs text-zinc-500">
+            Signal mode
+            <select
+              className="mt-1 w-full rounded border border-slate-700 bg-zinc-950 px-2 py-1.5 font-mono text-xs text-zinc-200"
+              value={form.mode}
+              onChange={(e) => set('mode', e.target.value as MaTrendMode)}
+            >
+              {MA_MODE_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          {form.mode === 'ema_cross' && field('Fast EMA period', 'fastPeriod')}
+          {field(form.mode === 'ema_cross' ? 'Slow EMA period' : 'SMA period', 'slowPeriod')}
+          {field('Confirm closes', 'confirmCloses')}
+          {field('ATR stop multiple (0 = off)', 'atrStopMultiple')}
+        </Group>
+      )}
+
+      {form.strategyId === 'swing_pullback' && (
+        <Group title="4h swing pullback (1d trend + 4h entry)">
+          {field('Trend EMA (days)', 'trendEmaDays')}
+          {field('ATR period (4h)', 'atrPeriod')}
+          {field('Pullback ATR multiple', 'pullbackAtrMultiple')}
+          {field('Stop ATR multiple', 'stopAtrMultiple')}
+          {field('Target ATR multiple', 'targetAtrMultiple')}
+          {field('Max hold hours (0 = off)', 'maxHoldHours')}
+          {hasPoorAsymmetry(form.targetAtrMultiple, form.stopAtrMultiple) && (
+            <Warning>
+              Low reward/risk asymmetry: target ATR multiple is below 1.5x the stop ATR multiple.
+            </Warning>
+          )}
+        </Group>
+      )}
 
       <Group title="Portfolio risk">
         {field('Max order (quote)', 'maxOrderQuoteSize')}
@@ -399,23 +411,14 @@ export function StrategyRiskForm({ state, strategy, draftRequest }: Props) {
 function PresetBar({
   presets,
   active,
-  form,
+  swingRatio,
   onSelect,
 }: {
   presets: readonly StrategyPreset[];
   active: StrategyPreset | undefined;
-  form: PresetFields;
+  swingRatio?: string;
   onSelect: (preset: StrategyPreset) => void;
 }) {
-  const net = minNetProfitPct(form);
-  const netColor = !net
-    ? 'text-zinc-400'
-    : net.gt(0)
-      ? 'text-emerald-300'
-      : net.isZero()
-        ? 'text-amber-300'
-        : 'text-rose-400';
-
   const gridCols = presets.length === 2 ? 'grid-cols-2' : 'grid-cols-3';
   return (
     <div className="mb-3">
@@ -440,13 +443,11 @@ function PresetBar({
       <p className="mt-1.5 truncate text-[11px] text-zinc-400" title={active?.summary}>
         {active?.summary ?? 'Custom settings'}
       </p>
-      <p
-        className="text-[11px] text-zinc-500"
-        title="Take profit minus trail drop minus two taker fees. Excludes the spread and stop-losses."
-      >
-        Min net after trail and taker fees:{' '}
-        <span className={`font-mono ${netColor}`}>{formatSignedPct(net?.toFixed())}</span>
-      </p>
+      {swingRatio && (
+        <p className="text-[11px] text-zinc-500">
+          Target / Stop ATR ratio: <span className="font-mono text-emerald-300">{swingRatio}x</span>
+        </p>
+      )}
     </div>
   );
 }
@@ -458,19 +459,18 @@ function StatePill({ snapshot }: { snapshot: StrategyPairStateSnapshot }) {
   const heldColor = winning ? 'bg-emerald-500/15 text-emerald-300' : 'bg-rose-500/15 text-rose-300';
   const [label, color] = {
     WATCHING: ['WATCHING', 'bg-slate-800 text-zinc-400'],
-    ARMED_DIP: ['ARMED', 'bg-amber-500/15 text-amber-300'],
+    ARMED: ['ARMED', 'bg-amber-500/15 text-amber-300'],
     WORKING_BUY: ['WORKING BUY', 'bg-cyan-500/15 text-cyan-300'],
     HOLDING: [`HOLDING ${pnl}`, heldColor],
-    TRAILING_EXIT: [`TRAILING ${pnl}`, heldColor],
     WORKING_SELL: [`WORKING SELL ${pnl}`, 'bg-cyan-500/15 text-cyan-300'],
   }[phase] as [string, string];
   const details = entryFillPrice
-    ? `Entry ${formatPrice(entryFillPrice)}, target ${formatPrice(targetExitPrice)}, stop ${formatPrice(stopPrice)}`
-    : snapshot.fastEma && snapshot.slowEma
-      ? `Fast EMA ${formatPrice(snapshot.fastEma)}, Slow EMA ${formatPrice(snapshot.slowEma)}, High ${formatPrice(snapshot.rollingHigh ?? snapshot.windowPeak)}`
-      : snapshot.stabilizeCount !== undefined
-        ? `Peak ${formatPrice(snapshot.windowPeak)}, trough ${formatPrice(snapshot.localTrough)}, stable ${snapshot.stabilizeCount}`
-        : `Peak ${formatPrice(snapshot.windowPeak)}, trough ${formatPrice(snapshot.localTrough)}`;
+    ? `Entry ${formatPrice(entryFillPrice)}, high close ${formatPrice(snapshot.highestClose)}, target ${formatPrice(targetExitPrice)}, stop ${formatPrice(stopPrice)}`
+    : snapshot.donchianHigh
+      ? `Donchian high ${formatPrice(snapshot.donchianHigh)}, ATR ${formatPrice(snapshot.atr)}`
+      : snapshot.fastMa && snapshot.slowMa
+        ? `Fast MA ${formatPrice(snapshot.fastMa)}, Slow MA ${formatPrice(snapshot.slowMa)}`
+        : `Trend EMA ${formatPrice(snapshot.trendEma)}, ATR ${formatPrice(snapshot.atr)}`;
   return (
     <span title={details} className={`rounded-full px-2 py-0.5 ${color}`}>
       {label}
@@ -478,25 +478,14 @@ function StatePill({ snapshot }: { snapshot: StrategyPairStateSnapshot }) {
   );
 }
 
-function FeeCallout({
-  maker,
-  feeBps,
-  takeProfitPct,
-}: { maker: boolean; feeBps: string; takeProfitPct: string }) {
+function FeeCallout({ maker, feeBps }: { maker: boolean; feeBps: string }) {
   const feePct = toDecimal(feeBps)?.div(100);
-  const roundTrip = maker ? toDecimal(MAKER_FRICTION_PCT) : feePct?.mul(2);
-  const tooSmall = roundTrip && toDecimal(takeProfitPct)?.lt(roundTrip);
   const fee = feePct?.toFixed(2) ?? '—';
   return (
-    <p
-      className={`col-span-2 rounded px-2 py-1.5 text-[11px] ${
-        tooSmall ? 'bg-amber-500/15 text-amber-300' : 'bg-slate-800/60 text-zinc-400'
-      }`}
-    >
+    <p className="col-span-2 rounded bg-slate-800/60 px-2 py-1.5 text-[11px] text-zinc-400">
       {maker
-        ? `Fees: 0.00% maker, ${fee}% on a market fallback or stop-loss.`
+        ? `Fees: 0.00% maker, ${fee}% on a market fallback or protective stop.`
         : `Fees: ${feePct?.mul(2).toFixed(2) ?? '—'}% round trip as taker, plus the spread.`}
-      {tooSmall && ` Take profit is below the ${roundTrip.toFixed(2)}% fee allowance.`}
     </p>
   );
 }

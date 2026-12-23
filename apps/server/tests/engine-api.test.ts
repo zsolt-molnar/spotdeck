@@ -95,20 +95,23 @@ describe('engine API', () => {
 
   it('returns 400 with the field name for invalid parameters', async () => {
     const { post } = await setup();
-    const res = await post('/api/config', { strategyParams: { dipPct: '0.1' } });
+    const res = await post('/api/config', { strategyParams: { breakoutDays: 1 } });
     expect(res.statusCode).toBe(400);
-    expect(res.json().error).toContain('dipPct');
+    expect(res.json().error).toContain('breakoutDays');
     for (const [key, payload] of [
       ['makerEntryTimeoutSec', { strategyParams: { makerEntryTimeoutSec: 9 } }],
       ['makerExitTimeoutSec', { strategyParams: { makerExitTimeoutSec: 9 } }],
       ['maxSpreadPct', { maxSpreadPct: '5.1' }],
       [
-        'fastEmaTicks',
-        { strategyId: 'bull_momentum', strategyParams: { fastEmaTicks: 30, slowEmaTicks: 20 } },
+        'fastPeriod',
+        {
+          strategyId: 'daily_ma_trend',
+          strategyParams: { mode: 'ema_cross', fastPeriod: 50, slowPeriod: 50 },
+        },
       ],
       [
-        'maxHoldMinutes',
-        { strategyId: 'bear_capitulation', strategyParams: { maxHoldMinutes: 0 } },
+        'targetAtrMultiple',
+        { strategyId: 'swing_pullback', strategyParams: { targetAtrMultiple: '0' } },
       ],
     ] as const) {
       const refused = await post('/api/config', payload);

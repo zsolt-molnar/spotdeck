@@ -408,7 +408,7 @@ function resultGroup(trades: MeasuredTrade[]): ResultGroup {
     .flatMap((t) => t.exits)
     .filter(
       ({ order }) =>
-        order.reason === 'trailing_take_profit' && d(order.realizedPnlQuote ?? '0').lt(0),
+        order.reason === 'target_take_profit' && d(order.realizedPnlQuote ?? '0').lt(0),
     );
   return {
     mode: first.mode,

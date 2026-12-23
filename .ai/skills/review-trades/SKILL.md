@@ -35,11 +35,11 @@ How to read it:
 
 Read the current `strategyId` and parameters from `config` in `GET /api/state`. If the server is not running, read `runtime_settings` in the database; anything not saved there uses `DEFAULT_PARAMS_BY_STRATEGY[strategyId]` in `packages/shared/src/api.schemas.ts` (`DEFAULT_CONFIG` in `apps/server/src/engine/runtime-config.ts`).
 
-Recognize all 3 regime strategies when interpreting entry reasons, excursions, and tuning knobs:
+Recognize all 3 candle-driven strategies when interpreting entry reasons, excursions, and tuning knobs:
 
-- `threshold_dip` (`dip_rebound_buy`): neutral/choppy dip & rebound — tune `lookbackMinutes`, `dipPct`, `reboundConfirmPct`, `takeProfitPct`, `trailDropPct`, `stopLossPct`, `maxHoldMinutes`.
-- `bull_momentum` (`momentum_breakout_buy`): bullish EMA trend breakout — tune `fastEmaTicks`, `slowEmaTicks`, `breakoutLookbackMinutes`, `breakoutBufferPct`, `takeProfitPct`, `trailDropPct`, `stopLossPct`, `maxHoldMinutes`. Check whether entries happened before EMA warm-up or chased extended breakouts (`breakoutBufferPct` too wide vs too narrow).
-- `bear_capitulation` (`capitulation_bounce_buy`): bearish capitulation bounce — tune `lookbackMinutes`, `flushDropPct`, `stabilizeTicks`, `reboundConfirmPct`, `takeProfitPct`, `trailDropPct`, `stopLossPct`, and mandatory `maxHoldMinutes` (`>= 1`). Inspect `time_stop` exit share and whether `stabilizeTicks` prevented falling-knife entries.
+- `daily_trend_breakout` (`donchian_breakout_buy` / `atr_trailing_exit`): `1d` Donchian breakout with ATR trailing stop — tune `breakoutDays`, `atrPeriod`, `atrExitMultiple`, `hardStopPct`.
+- `daily_ma_trend` (`ma_trend_buy` / `ma_trend_exit`): `1d` EMA crossover or Close vs SMA filter — tune `mode`, `fastPeriod`, `slowPeriod`, `confirmCloses`, `atrStopMultiple`.
+- `swing_pullback` (`swing_pullback_buy` / `target_take_profit` / `stop_loss` / `time_stop`): `1d` EMA trend filter + `4h` ATR pullback entry — tune `trendEmaDays`, `atrPeriod`, `pullbackAtrMultiple`, `stopAtrMultiple`, `targetAtrMultiple`, `maxHoldHours`.
 
 ## 2. Inspect flagged problems
 

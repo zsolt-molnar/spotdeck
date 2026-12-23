@@ -1,4 +1,6 @@
 import type {
+  Candle,
+  CandleTimeframe,
   OrderResult,
   OrderSide,
   RuntimeConfig,
@@ -23,19 +25,36 @@ export interface RestoredPosition {
   baseAmount: string;
   entryQuoteSpent: string;
   trailingPeak?: string;
+  stopPrice?: string;
+  targetPrice?: string;
   openedAt: string;
 }
 
 /**
- * Two-phase lifecycle: `onTick` only proposes a signal. A signal may be refused by
- * RiskManager or never fill, so holdings change only in the order callbacks.
+ * Two-phase lifecycle: `onCandleClose` and `onTick` only propose signals. A signal may be refused
+ * by RiskManager or never fill, so holdings change only in the order callbacks.
  */
 export interface IStrategy {
   readonly id: string;
+  /** Closed-candle timeframes the strategy subscribes to (e.g. `['1d']` or `['1d', '4h']`). */
+  readonly requiredTimeframes?: readonly CandleTimeframe[];
   /** Updates parameters immediately on boot or runtime config change (even while stopped). */
   setParams?(params: StrategyParams): void;
-  /** Records prices, including while an order is working and `onTick` is not called. */
+  /** Records live prices, including while an order is working and `onTick` is not called. */
   observe?(ctx: StrategyContext): void;
+  /**
+   * Primary signal hook for candle-driven strategies. Called strictly once per newly closed candle
+   * bar (`candles` are sorted oldest-first and contain only closed bars).
+   */
+  onCandleClose?(
+    pair: string,
+    timeframe: CandleTimeframe,
+    candles: readonly Candle[],
+    context: StrategyContext,
+  ): StrategySignal | null;
+  /** Hydrates indicator state from cached historical closed candles on boot without emitting signals. */
+  seedCandles?(pair: string, timeframe: CandleTimeframe, candles: readonly Candle[]): void;
+  /** Live tick hook for protective stop-loss checks, target/time exits, and price observation. */
   onTick(ctx: StrategyContext): StrategySignal | null;
   onOrderPlaced?(order: OrderResult): void | Promise<void>;
   onOrderFilled(order: OrderResult, ticker: TickerSnapshot): void | Promise<void>;

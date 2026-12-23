@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
+  Candle,
+  CandleTimeframe,
   OrderResult,
   OrderSide,
   StrategyPhase,
@@ -29,6 +31,8 @@ export interface PositionRecord {
   baseAmount?: string;
   entryQuoteSpent?: string;
   trailingPeak?: string;
+  stopPrice?: string;
+  targetPrice?: string;
   phase: StrategyPhase;
   /** Exchange id; missing if the server died before the exchange replied. */
   workingOrderId?: string;
@@ -58,6 +62,10 @@ export interface SpotDeckDb {
   insertTick(tick: Ticker): void;
   listTicks(pair: string, limit?: number): Ticker[];
   listTicksSince(pair: string, sinceIso: string): Ticker[];
+  upsertCandles(pair: string, timeframe: CandleTimeframe, candles: readonly Candle[]): void;
+  /** Returns closed candles oldest-first (up to `limit` most recent bars). */
+  listCandles(pair: string, timeframe: CandleTimeframe, limit?: number): Candle[];
+  newestCandleStart(pair: string, timeframe: CandleTimeframe): number | null;
   pruneOldData(
     retentionDays?: number,
     nowMs?: number,
@@ -86,15 +94,22 @@ const ORDER_COLUMNS_ADDED: Record<string, string> = {
   updated_at: 'TEXT',
 };
 
-function migrateOrdersLog(db: Database.Database): void {
+const POSITION_COLUMNS_ADDED: Record<string, string> = {
+  stop_price: 'TEXT',
+  target_price: 'TEXT',
+};
+
+function migrateColumns(
+  db: Database.Database,
+  table: string,
+  columns: Record<string, string>,
+): void {
   const existing = new Set(
-    (db.prepare('PRAGMA table_info(orders_log)').all() as Array<{ name: string }>).map(
-      (c) => c.name,
-    ),
+    (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((c) => c.name),
   );
-  for (const [name, type] of Object.entries(ORDER_COLUMNS_ADDED)) {
+  for (const [name, type] of Object.entries(columns)) {
     if (!existing.has(name)) {
-      db.exec(`ALTER TABLE orders_log ADD COLUMN ${name} ${type}`);
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
     }
   }
 }
@@ -131,6 +146,15 @@ export function toOrder(r: Row): OrderResult {
 }
 
 export function toPosition(r: Row): PositionRecord {
+  const rawPhase = String(r.phase);
+  const phase: StrategyPhase =
+    rawPhase === 'WORKING_BUY' ||
+    rawPhase === 'WORKING_SELL' ||
+    rawPhase === 'HOLDING' ||
+    rawPhase === 'ARMED' ||
+    rawPhase === 'WATCHING'
+      ? rawPhase
+      : 'HOLDING';
   return {
     mode: r.mode as TradingMode,
     pair: String(r.pair),
@@ -139,7 +163,9 @@ export function toPosition(r: Row): PositionRecord {
     baseAmount: text(r.executed_base_amount),
     entryQuoteSpent: text(r.entry_quote_spent),
     trailingPeak: text(r.trailing_peak),
-    phase: r.phase as StrategyPhase,
+    stopPrice: text(r.stop_price),
+    targetPrice: text(r.target_price),
+    phase,
     workingOrderId: text(r.working_order_id),
     workingClientOrderId: text(r.working_client_order_id),
     openedAt: String(r.opened_at),
@@ -154,6 +180,16 @@ function toTick(r: Row): Ticker {
     mid: String(r.mid),
     spreadPct: String(r.spread_pct),
     ts: String(r.ts),
+  };
+}
+
+function toCandle(r: Row): Candle {
+  return {
+    start: Number(r.start),
+    open: String(r.open),
+    high: String(r.high),
+    low: String(r.low),
+    close: String(r.close),
   };
 }
 
@@ -209,6 +245,8 @@ export function openDb(dbPath = getEnv().SPOTDECK_DB_PATH): SpotDeckDb {
       executed_base_amount TEXT,
       entry_quote_spent TEXT,
       trailing_peak TEXT,
+      stop_price TEXT,
+      target_price TEXT,
       phase TEXT NOT NULL,
       working_order_id TEXT,
       working_client_order_id TEXT,
@@ -224,6 +262,16 @@ export function openDb(dbPath = getEnv().SPOTDECK_DB_PATH): SpotDeckDb {
       spread_pct TEXT NOT NULL,
       ts TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS historical_candles (
+      pair TEXT NOT NULL,
+      timeframe TEXT NOT NULL,
+      start INTEGER NOT NULL,
+      open TEXT NOT NULL,
+      high TEXT NOT NULL,
+      low TEXT NOT NULL,
+      close TEXT NOT NULL,
+      PRIMARY KEY (pair, timeframe, start)
+    ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS risk_rejections (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       mode TEXT NOT NULL,
@@ -239,7 +287,8 @@ export function openDb(dbPath = getEnv().SPOTDECK_DB_PATH): SpotDeckDb {
     CREATE INDEX IF NOT EXISTS idx_ticks_pair_ts ON price_ticks(pair, ts DESC);
     CREATE INDEX IF NOT EXISTS idx_rejections_created ON risk_rejections(created_at DESC);
   `);
-  migrateOrdersLog(db);
+  migrateColumns(db, 'orders_log', ORDER_COLUMNS_ADDED);
+  migrateColumns(db, 'strategy_positions', POSITION_COLUMNS_ADDED);
   seedRuntimeSettings(db);
   logger.info({ path: resolved }, 'SQLite ready');
 
@@ -270,6 +319,20 @@ export function openDb(dbPath = getEnv().SPOTDECK_DB_PATH): SpotDeckDb {
   const insertTickStmt = db.prepare(`
     INSERT INTO price_ticks (pair, bid, ask, mid, spread_pct, ts)
     VALUES (@pair, @bid, @ask, @mid, @spreadPct, @ts)
+  `);
+  const upsertCandleStmt = db.prepare(`
+    INSERT OR REPLACE INTO historical_candles (pair, timeframe, start, open, high, low, close)
+    VALUES (@pair, @timeframe, @start, @open, @high, @low, @close)
+  `);
+  const listCandlesStmt = db.prepare(`
+    SELECT start, open, high, low, close
+    FROM historical_candles
+    WHERE pair = ? AND timeframe = ?
+    ORDER BY start DESC
+    LIMIT ?
+  `);
+  const newestCandleStmt = db.prepare(`
+    SELECT MAX(start) AS start FROM historical_candles WHERE pair = ? AND timeframe = ?
   `);
   const deleteOldTicks = db.prepare('DELETE FROM price_ticks WHERE ts < ?');
   const deleteOldRejections = db.prepare('DELETE FROM risk_rejections WHERE created_at < ?');
@@ -382,6 +445,23 @@ export function openDb(dbPath = getEnv().SPOTDECK_DB_PATH): SpotDeckDb {
           .all(pair, sinceIso) as Row[]
       ).map(toTick);
     },
+    upsertCandles(pair, timeframe, candles) {
+      if (candles.length === 0) {
+        return;
+      }
+      db.transaction(() => {
+        for (const candle of candles) {
+          upsertCandleStmt.run({ pair, timeframe, ...candle });
+        }
+      })();
+    },
+    listCandles(pair, timeframe, limit = 500) {
+      return (listCandlesStmt.all(pair, timeframe, limit) as Row[]).map(toCandle).reverse();
+    },
+    newestCandleStart(pair, timeframe) {
+      const row = newestCandleStmt.get(pair, timeframe) as { start: number | null } | undefined;
+      return row?.start ?? null;
+    },
     pruneOldData,
     getRuntimeSettings() {
       const row = db.prepare('SELECT json FROM runtime_settings WHERE id = 1').get() as
@@ -399,10 +479,12 @@ export function openDb(dbPath = getEnv().SPOTDECK_DB_PATH): SpotDeckDb {
       db.prepare(`
         INSERT OR REPLACE INTO strategy_positions (
           mode, pair, base_asset, entry_fill_price, executed_base_amount, entry_quote_spent,
-          trailing_peak, phase, working_order_id, working_client_order_id, opened_at
+          trailing_peak, stop_price, target_price, phase, working_order_id,
+          working_client_order_id, opened_at
         ) VALUES (
           @mode, @pair, @baseAsset, @entryFillPrice, @baseAmount, @entryQuoteSpent,
-          @trailingPeak, @phase, @workingOrderId, @workingClientOrderId, @openedAt
+          @trailingPeak, @stopPrice, @targetPrice, @phase, @workingOrderId,
+          @workingClientOrderId, @openedAt
         )
       `).run({
         mode: p.mode,
@@ -412,6 +494,8 @@ export function openDb(dbPath = getEnv().SPOTDECK_DB_PATH): SpotDeckDb {
         baseAmount: p.baseAmount ?? null,
         entryQuoteSpent: p.entryQuoteSpent ?? null,
         trailingPeak: p.trailingPeak ?? null,
+        stopPrice: p.stopPrice ?? null,
+        targetPrice: p.targetPrice ?? null,
         phase: p.phase,
         workingOrderId: p.workingOrderId ?? null,
         workingClientOrderId: p.workingClientOrderId ?? null,

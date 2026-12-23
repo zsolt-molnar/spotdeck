@@ -2,9 +2,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  DEFAULT_BEAR_CAPITULATION_PARAMS,
-  DEFAULT_BULL_MOMENTUM_PARAMS,
+  DEFAULT_DAILY_MA_TREND_PARAMS,
+  DEFAULT_DAILY_TREND_BREAKOUT_PARAMS,
   DEFAULT_RUNTIME_CONFIG,
+  DEFAULT_SWING_PULLBACK_PARAMS,
+  dailyMaTrendParamsSchema,
+  dailyTrendBreakoutParamsSchema,
   runtimeConfigBodySchema,
   strategyParamsSchema,
 } from '@spotdeck/shared';
@@ -14,7 +17,7 @@ import { loadRuntimeConfig, mergeConfig } from '../src/engine/runtime-config.js'
 
 const EXPECTED_DEFAULTS = {
   dryRun: true,
-  strategyId: 'threshold_dip',
+  strategyId: 'daily_trend_breakout',
   activePair: 'BTC/USD',
   watchPairs: ['BTC/USD', 'ETH/USD', 'SOL/USD'],
   maxOrderQuoteSize: '100',
@@ -25,16 +28,13 @@ const EXPECTED_DEFAULTS = {
   pollIntervalMs: 5000,
   strategyParams: {
     executionMode: 'maker_prefer',
-    lookbackMinutes: 60,
-    dipPct: '2.0',
-    reboundConfirmPct: '0.30',
-    makerEntryTimeoutSec: 40,
-    takeProfitPct: '1.1',
-    trailDropPct: '0.25',
-    stopLossPct: '2.5',
-    maxHoldMinutes: 0,
-    makerExitTimeoutSec: 25,
     estimatedTakerFeeBps: '9',
+    makerEntryTimeoutSec: 40,
+    makerExitTimeoutSec: 25,
+    breakoutDays: 20,
+    atrPeriod: 14,
+    atrExitMultiple: '3.0',
+    hardStopPct: '0',
   },
 };
 
@@ -47,6 +47,18 @@ describe('default config', () => {
   it.each(['makerEntryTimeoutSec', 'makerExitTimeoutSec'])('requires %s >= 10', (key) => {
     expect(strategyParamsSchema.safeParse({ [key]: 9 }).success).toBe(false);
     expect(strategyParamsSchema.safeParse({ [key]: 10 }).success).toBe(true);
+  });
+
+  it('enforces fastPeriod < slowPeriod when daily_ma_trend mode is ema_cross', () => {
+    expect(
+      dailyMaTrendParamsSchema.safeParse({ mode: 'ema_cross', fastPeriod: 50, slowPeriod: 50 })
+        .success,
+    ).toBe(false);
+    expect(
+      dailyMaTrendParamsSchema.safeParse({ mode: 'price_vs_sma', fastPeriod: 50, slowPeriod: 50 })
+        .success,
+    ).toBe(true);
+    expect(dailyTrendBreakoutParamsSchema.safeParse({ atrExitMultiple: '0' }).success).toBe(false);
   });
 
   it.each([
@@ -89,7 +101,11 @@ describe('saved settings', () => {
         watchPairs: ['ETH/USD'],
         maxSpreadPct: '8',
         maxOrderQuoteSize: '25',
-        strategyParams: { makerEntryTimeoutSec: 5, makerExitTimeoutSec: 12, stopLossPct: '4' },
+        strategyParams: {
+          makerEntryTimeoutSec: 5,
+          makerExitTimeoutSec: 12,
+          breakoutDays: 30,
+        },
       },
       true,
     );
@@ -97,56 +113,64 @@ describe('saved settings', () => {
       watchPairs: ['ETH/USD'],
       maxSpreadPct: '5',
       maxOrderQuoteSize: '25',
-      strategyParams: { makerEntryTimeoutSec: 10, makerExitTimeoutSec: 12, stopLossPct: '4' },
+      strategyParams: {
+        makerEntryTimeoutSec: 10,
+        makerExitTimeoutSec: 12,
+        breakoutDays: 30,
+      },
     });
   });
 
-  it('loads a saved manual_only config as threshold_dip and keeps the other settings', () => {
-    const saved = { strategyId: 'manual_only', watchPairs: ['ETH/USD'], maxOrderQuoteSize: '25' };
-    const dip = { ...EXPECTED_DEFAULTS.strategyParams, dipPct: '3', stopLossPct: '4' };
-    expect(loadRuntimeConfig({ ...saved, strategyParams: dip }, true)).toMatchObject({
-      ...saved,
-      strategyId: 'threshold_dip',
-      strategyParams: dip,
-    });
-    const other = { ...saved, strategyParams: DEFAULT_BULL_MOMENTUM_PARAMS };
-    expect(loadRuntimeConfig(other, true)).toMatchObject({
-      ...saved,
-      strategyId: 'threshold_dip',
-      strategyParams: EXPECTED_DEFAULTS.strategyParams,
-    });
-  });
+  it.each(['manual_only', 'threshold_dip', 'bull_momentum', 'bear_capitulation'])(
+    'migrates retired saved strategyId %s to daily_trend_breakout while preserving user caps',
+    (retiredId) => {
+      const saved = {
+        strategyId: retiredId,
+        watchPairs: ['ETH/USD'],
+        maxOrderQuoteSize: '25',
+        strategyParams: { executionMode: 'market_only', dipPct: '3', stopLossPct: '4' },
+      };
+      expect(loadRuntimeConfig(saved, true)).toMatchObject({
+        strategyId: 'daily_trend_breakout',
+        watchPairs: ['ETH/USD'],
+        maxOrderQuoteSize: '25',
+        strategyParams: {
+          ...DEFAULT_DAILY_TREND_BREAKOUT_PARAMS,
+          executionMode: 'market_only',
+        },
+      });
+    },
+  );
 
-  it('switches strategyParams schema cleanly across threshold_dip, bull_momentum, and bear_capitulation', () => {
-    const bull = mergeConfig(DEFAULT_RUNTIME_CONFIG, {
-      strategyId: 'bull_momentum',
-      strategyParams: { fastEmaTicks: 10, slowEmaTicks: 30 },
+  it('switches strategyParams schema cleanly across daily_trend_breakout, daily_ma_trend, and swing_pullback', () => {
+    const ma = mergeConfig(DEFAULT_RUNTIME_CONFIG, {
+      strategyId: 'daily_ma_trend',
+      strategyParams: { fastPeriod: 10, slowPeriod: 30 },
     });
-    expect(bull.strategyId).toBe('bull_momentum');
-    expect(bull.strategyParams).toEqual({
-      ...DEFAULT_BULL_MOMENTUM_PARAMS,
-      fastEmaTicks: 10,
-      slowEmaTicks: 30,
+    expect(ma.strategyId).toBe('daily_ma_trend');
+    expect(ma.strategyParams).toEqual({
+      ...DEFAULT_DAILY_MA_TREND_PARAMS,
+      fastPeriod: 10,
+      slowPeriod: 30,
     });
 
-    const bear = mergeConfig(bull, { strategyId: 'bear_capitulation' });
-    expect(bear.strategyId).toBe('bear_capitulation');
-    expect(bear.strategyParams).toEqual(DEFAULT_BEAR_CAPITULATION_PARAMS);
+    const swing = mergeConfig(ma, { strategyId: 'swing_pullback' });
+    expect(swing.strategyId).toBe('swing_pullback');
+    expect(swing.strategyParams).toEqual(DEFAULT_SWING_PULLBACK_PARAMS);
 
-    // Saved bear_capitulation with maxHoldMinutes: 0 is clamped to default instead of discarding settings.
-    const loadedBear = loadRuntimeConfig(
+    const loadedSwing = loadRuntimeConfig(
       {
-        strategyId: 'bear_capitulation',
+        strategyId: 'swing_pullback',
         cooldownSeconds: 90,
-        strategyParams: { flushDropPct: '3.5', maxHoldMinutes: 0 },
+        strategyParams: { pullbackAtrMultiple: '2.4', maxHoldHours: 96 },
       },
       true,
     );
-    expect(loadedBear.strategyId).toBe('bear_capitulation');
-    expect(loadedBear.cooldownSeconds).toBe(90);
-    expect(loadedBear.strategyParams).toMatchObject({
-      flushDropPct: '3.5',
-      maxHoldMinutes: DEFAULT_BEAR_CAPITULATION_PARAMS.maxHoldMinutes,
+    expect(loadedSwing.strategyId).toBe('swing_pullback');
+    expect(loadedSwing.cooldownSeconds).toBe(90);
+    expect(loadedSwing.strategyParams).toMatchObject({
+      pullbackAtrMultiple: '2.4',
+      maxHoldHours: 96,
     });
   });
 });

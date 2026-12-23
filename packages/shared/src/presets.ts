@@ -1,19 +1,17 @@
 import { DEFAULT_WATCH_PAIRS } from './api.schemas.js';
 import type {
-  BearCapitulationParams,
-  BullMomentumParams,
+  DailyMaTrendParams,
+  DailyTrendBreakoutParams,
   StrategyName,
-  ThresholdDipParams,
+  SwingPullbackParams,
 } from './domain.js';
 
 export type StrategyPresetId =
-  | 'smoke_test'
-  | 'choppy_range'
-  | 'balanced_24h'
-  | 'bull_breakout'
-  | 'bull_pullback'
-  | 'deep_flush'
-  | 'defensive_bounce';
+  | 'standard_20d'
+  | 'slow_40d'
+  | 'ema_20_50'
+  | 'sma_50_filter'
+  | 'deep_swing_4h';
 export type PresetKey = StrategyPresetId;
 
 interface PresetBase {
@@ -27,203 +25,146 @@ interface PresetBase {
 }
 
 /** Order size, loss and position limits are left out on purpose: they stay as the user set them. */
-export interface ThresholdDipPreset extends PresetBase {
-  strategyId: 'threshold_dip';
-  strategyParams: Omit<ThresholdDipParams, 'maxHoldMinutes'>;
+export interface DailyTrendBreakoutPreset extends PresetBase {
+  strategyId: 'daily_trend_breakout';
+  strategyParams: DailyTrendBreakoutParams;
 }
 
-export interface BullMomentumPreset extends PresetBase {
-  strategyId: 'bull_momentum';
-  strategyParams: Omit<BullMomentumParams, 'maxHoldMinutes'>;
+export interface DailyMaTrendPreset extends PresetBase {
+  strategyId: 'daily_ma_trend';
+  strategyParams: DailyMaTrendParams;
 }
 
-export interface BearCapitulationPreset extends PresetBase {
-  strategyId: 'bear_capitulation';
-  strategyParams: BearCapitulationParams;
+export interface SwingPullbackPreset extends PresetBase {
+  strategyId: 'swing_pullback';
+  strategyParams: SwingPullbackParams;
 }
 
-export type AutoStrategyPreset = ThresholdDipPreset | BullMomentumPreset | BearCapitulationPreset;
+export type AutoStrategyPreset =
+  | DailyTrendBreakoutPreset
+  | DailyMaTrendPreset
+  | SwingPullbackPreset;
 export type StrategyPreset = AutoStrategyPreset;
 
 const EXECUTION = {
   executionMode: 'maker_prefer',
   estimatedTakerFeeBps: '9',
+  makerEntryTimeoutSec: 40,
+  makerExitTimeoutSec: 25,
 } as const;
 
-const THRESHOLD_DIP_PRESETS: readonly ThresholdDipPreset[] = [
+const DAILY_TREND_BREAKOUT_PRESETS: readonly DailyTrendBreakoutPreset[] = [
   {
-    strategyId: 'threshold_dip',
+    strategyId: 'daily_trend_breakout',
     watchPairs: DEFAULT_WATCH_PAIRS,
-    id: 'smoke_test',
-    label: 'Smoke 1-2h',
-    summary: 'Small, frequent trades to check that everything works. Use in paper mode.',
-    maxSpreadPct: '0.15',
-    cooldownSeconds: 30,
-    strategyParams: {
-      ...EXECUTION,
-      lookbackMinutes: 30,
-      dipPct: '0.75',
-      reboundConfirmPct: '0.15',
-      takeProfitPct: '0.55',
-      trailDropPct: '0.15',
-      stopLossPct: '1.2',
-      makerEntryTimeoutSec: 35,
-      makerExitTimeoutSec: 25,
-    },
-  },
-  {
-    strategyId: 'threshold_dip',
-    watchPairs: DEFAULT_WATCH_PAIRS,
-    id: 'choppy_range',
-    label: 'Choppy',
-    summary: 'Sideways market: buys shallow dips and takes modest profits.',
-    maxSpreadPct: '0.20',
-    cooldownSeconds: 45,
-    strategyParams: {
-      ...EXECUTION,
-      lookbackMinutes: 45,
-      dipPct: '1.25',
-      reboundConfirmPct: '0.20',
-      takeProfitPct: '0.75',
-      trailDropPct: '0.20',
-      stopLossPct: '1.75',
-      makerEntryTimeoutSec: 35,
-      makerExitTimeoutSec: 25,
-    },
-  },
-  {
-    strategyId: 'threshold_dip',
-    watchPairs: DEFAULT_WATCH_PAIRS,
-    id: 'balanced_24h',
-    label: 'Balanced 24h+',
-    summary: 'Mixed or unclear market: fewer, larger trades for unattended runs.',
+    id: 'standard_20d',
+    label: 'Standard 20d',
+    summary: 'Classic 20-day Donchian breakout with 3x ATR trailing exit.',
     maxSpreadPct: '0.25',
     cooldownSeconds: 60,
     strategyParams: {
       ...EXECUTION,
-      lookbackMinutes: 60,
-      dipPct: '2.0',
-      reboundConfirmPct: '0.30',
-      takeProfitPct: '1.15',
-      trailDropPct: '0.25',
-      stopLossPct: '2.5',
-      makerEntryTimeoutSec: 40,
-      makerExitTimeoutSec: 25,
+      breakoutDays: 20,
+      atrPeriod: 14,
+      atrExitMultiple: '3.0',
+      hardStopPct: '0',
     },
   },
-];
-
-const BULL_MOMENTUM_PRESETS: readonly BullMomentumPreset[] = [
   {
-    strategyId: 'bull_momentum',
+    strategyId: 'daily_trend_breakout',
     watchPairs: DEFAULT_WATCH_PAIRS,
-    id: 'bull_breakout',
-    label: 'Bull Breakout',
-    summary: 'Strong uptrend: enters confirmed EMA breakouts and lets winners trail wide.',
+    id: 'slow_40d',
+    label: 'Slow 40d',
+    summary: 'High-conviction 40-day breakout to filter chop and ride major cycles.',
     maxSpreadPct: '0.25',
     cooldownSeconds: 60,
     strategyParams: {
       ...EXECUTION,
-      fastEmaTicks: 12,
-      slowEmaTicks: 36,
-      breakoutLookbackMinutes: 30,
-      breakoutBufferPct: '0.15',
-      takeProfitPct: '1.8',
-      trailDropPct: '0.55',
-      stopLossPct: '2.2',
-      makerEntryTimeoutSec: 30,
-      makerExitTimeoutSec: 30,
-    },
-  },
-  {
-    strategyId: 'bull_momentum',
-    watchPairs: DEFAULT_WATCH_PAIRS,
-    id: 'bull_pullback',
-    label: 'Bull Pullback',
-    summary: 'Steady uptrend: faster EMA confirmation with tighter breakout and trailing exit.',
-    maxSpreadPct: '0.25',
-    cooldownSeconds: 45,
-    strategyParams: {
-      ...EXECUTION,
-      fastEmaTicks: 10,
-      slowEmaTicks: 30,
-      breakoutLookbackMinutes: 20,
-      breakoutBufferPct: '0.05',
-      takeProfitPct: '1.35',
-      trailDropPct: '0.35',
-      stopLossPct: '2.0',
-      makerEntryTimeoutSec: 30,
-      makerExitTimeoutSec: 25,
+      breakoutDays: 40,
+      atrPeriod: 14,
+      atrExitMultiple: '3.0',
+      hardStopPct: '0',
     },
   },
 ];
 
-const BEAR_CAPITULATION_PRESETS: readonly BearCapitulationPreset[] = [
+const DAILY_MA_TREND_PRESETS: readonly DailyMaTrendPreset[] = [
   {
-    strategyId: 'bear_capitulation',
+    strategyId: 'daily_ma_trend',
     watchPairs: DEFAULT_WATCH_PAIRS,
-    id: 'deep_flush',
-    label: 'Deep Flush',
-    summary: 'Bearish flush: stays in cash until a 4% sell-off stabilizes, with 120m time-stop.',
-    maxSpreadPct: '0.35',
-    cooldownSeconds: 120,
+    id: 'ema_20_50',
+    label: 'EMA 20/50 Cross',
+    summary:
+      'Daily EMA20/EMA50 crossover: enters bullish crosses, sits in cash on bearish crosses.',
+    maxSpreadPct: '0.25',
+    cooldownSeconds: 60,
     strategyParams: {
       ...EXECUTION,
-      lookbackMinutes: 120,
-      flushDropPct: '4.0',
-      stabilizeTicks: 4,
-      reboundConfirmPct: '0.50',
-      takeProfitPct: '1.6',
-      trailDropPct: '0.35',
-      stopLossPct: '2.5',
-      maxHoldMinutes: 120,
-      makerEntryTimeoutSec: 45,
-      makerExitTimeoutSec: 30,
+      mode: 'ema_cross',
+      fastPeriod: 20,
+      slowPeriod: 50,
+      confirmCloses: 1,
+      atrStopMultiple: '0',
     },
   },
   {
-    strategyId: 'bear_capitulation',
+    strategyId: 'daily_ma_trend',
     watchPairs: DEFAULT_WATCH_PAIRS,
-    id: 'defensive_bounce',
-    label: 'Defensive Bounce',
-    summary: 'Cautious bear bounce: requires 5 stable ticks, takes quick profits, 60m time-stop.',
+    id: 'sma_50_filter',
+    label: 'SMA 50 Filter',
+    summary: 'Long when daily close holds above SMA50; stays in cash below it.',
     maxSpreadPct: '0.25',
+    cooldownSeconds: 60,
+    strategyParams: {
+      ...EXECUTION,
+      mode: 'price_vs_sma',
+      fastPeriod: 20,
+      slowPeriod: 50,
+      confirmCloses: 1,
+      atrStopMultiple: '0',
+    },
+  },
+];
+
+const SWING_PULLBACK_PRESETS: readonly SwingPullbackPreset[] = [
+  {
+    strategyId: 'swing_pullback',
+    watchPairs: DEFAULT_WATCH_PAIRS,
+    id: 'deep_swing_4h',
+    label: 'Deep Swing 4h',
+    summary: 'Waits for deeper 2.8x ATR pullbacks with wider 3.5:1.5 ATR reward/risk.',
+    maxSpreadPct: '0.30',
     cooldownSeconds: 90,
     strategyParams: {
       ...EXECUTION,
-      lookbackMinutes: 90,
-      flushDropPct: '3.2',
-      stabilizeTicks: 5,
-      reboundConfirmPct: '0.45',
-      takeProfitPct: '1.1',
-      trailDropPct: '0.25',
-      stopLossPct: '1.8',
-      maxHoldMinutes: 60,
-      makerEntryTimeoutSec: 40,
-      makerExitTimeoutSec: 25,
+      trendEmaDays: 50,
+      atrPeriod: 14,
+      pullbackAtrMultiple: '2.8',
+      stopAtrMultiple: '1.5',
+      targetAtrMultiple: '3.5',
+      maxHoldHours: 72,
     },
   },
 ];
 
 /**
- * Presets grouped by strategy. Every preset strictly satisfies `takeProfitPct - trailDropPct > 0.38%`
- * and clears a worst-case taker round trip plus its spread limit.
- * `apps/server/tests/presets.test.ts` enforces this.
+ * Presets grouped by strategy. Positive-asymmetry parameters are verified by
+ * `apps/server/tests/presets.test.ts`.
  */
 export const STRATEGY_PRESETS_BY_STRATEGY = {
-  threshold_dip: THRESHOLD_DIP_PRESETS,
-  bull_momentum: BULL_MOMENTUM_PRESETS,
-  bear_capitulation: BEAR_CAPITULATION_PRESETS,
+  daily_trend_breakout: DAILY_TREND_BREAKOUT_PRESETS,
+  daily_ma_trend: DAILY_MA_TREND_PRESETS,
+  swing_pullback: SWING_PULLBACK_PRESETS,
 } as const satisfies Record<StrategyName, readonly StrategyPreset[]>;
 
 export const DEFAULT_PRESET_BY_STRATEGY: Record<StrategyName, StrategyPreset> = {
-  threshold_dip: THRESHOLD_DIP_PRESETS[2] as ThresholdDipPreset,
-  bull_momentum: BULL_MOMENTUM_PRESETS[0] as BullMomentumPreset,
-  bear_capitulation: BEAR_CAPITULATION_PRESETS[0] as BearCapitulationPreset,
+  daily_trend_breakout: DAILY_TREND_BREAKOUT_PRESETS[0] as DailyTrendBreakoutPreset,
+  daily_ma_trend: DAILY_MA_TREND_PRESETS[0] as DailyMaTrendPreset,
+  swing_pullback: SWING_PULLBACK_PRESETS[0] as SwingPullbackPreset,
 };
 
 export const STRATEGY_PRESETS: readonly StrategyPreset[] = [
-  ...THRESHOLD_DIP_PRESETS,
-  ...BULL_MOMENTUM_PRESETS,
-  ...BEAR_CAPITULATION_PRESETS,
+  ...DAILY_TREND_BREAKOUT_PRESETS,
+  ...DAILY_MA_TREND_PRESETS,
+  ...SWING_PULLBACK_PRESETS,
 ];

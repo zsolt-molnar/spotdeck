@@ -1,10 +1,10 @@
 import {
-  DEFAULT_BEAR_CAPITULATION_PARAMS,
-  DEFAULT_BULL_MOMENTUM_PARAMS,
-  DEFAULT_PARAMS_BY_STRATEGY,
+  DEFAULT_DAILY_MA_TREND_PARAMS,
+  DEFAULT_DAILY_TREND_BREAKOUT_PARAMS,
   DEFAULT_PRESET_BY_STRATEGY,
-  DEFAULT_THRESHOLD_DIP_PARAMS,
+  DEFAULT_SWING_PULLBACK_PARAMS,
   type ExecutionMode,
+  type MaTrendMode,
   type RuntimeConfig,
   STRATEGY_PRESETS_BY_STRATEGY,
   type StrategyName,
@@ -13,8 +13,8 @@ import {
 import type { Decimal } from 'decimal.js';
 import { toDecimal } from './format';
 
-/** Take profit below this share of the stop loss is flagged as a poor risk/reward. */
-const MIN_REWARD_TO_RISK = '0.35';
+/** Swing pullback target below 1.5x the stop is flagged as poor asymmetry. */
+const MIN_SWING_REWARD_TO_RISK = '1.5';
 
 /** The form fields a preset can set. Numbers are strings because they fill text inputs. */
 export interface PresetFields {
@@ -23,30 +23,34 @@ export interface PresetFields {
   executionMode: ExecutionMode;
   maxSpreadPct: string;
   cooldownSeconds: string;
-  lookbackMinutes: string;
-  dipPct: string;
-  reboundConfirmPct: string;
-  fastEmaTicks: string;
-  slowEmaTicks: string;
-  breakoutLookbackMinutes: string;
-  breakoutBufferPct: string;
-  flushDropPct: string;
-  stabilizeTicks: string;
-  takeProfitPct: string;
-  trailDropPct: string;
-  stopLossPct: string;
-  maxHoldMinutes: string;
   estimatedTakerFeeBps: string;
   makerEntryTimeoutSec: string;
   makerExitTimeoutSec: string;
+  // daily_trend_breakout
+  breakoutDays: string;
+  atrPeriod: string;
+  atrExitMultiple: string;
+  hardStopPct: string;
+  // daily_ma_trend
+  mode: MaTrendMode;
+  fastPeriod: string;
+  slowPeriod: string;
+  confirmCloses: string;
+  atrStopMultiple: string;
+  // swing_pullback
+  trendEmaDays: string;
+  pullbackAtrMultiple: string;
+  stopAtrMultiple: string;
+  targetAtrMultiple: string;
+  maxHoldHours: string;
 }
 
 /** The editable settings as form text. Fields of inactive strategies get their defaults. */
 export function toForm(cfg: RuntimeConfig) {
   const p = cfg.strategyParams;
-  const td = 'dipPct' in p ? p : DEFAULT_THRESHOLD_DIP_PARAMS;
-  const bm = 'fastEmaTicks' in p ? p : DEFAULT_BULL_MOMENTUM_PARAMS;
-  const bc = 'flushDropPct' in p ? p : DEFAULT_BEAR_CAPITULATION_PARAMS;
+  const dtb = 'breakoutDays' in p ? p : DEFAULT_DAILY_TREND_BREAKOUT_PARAMS;
+  const dmt = 'mode' in p ? p : DEFAULT_DAILY_MA_TREND_PARAMS;
+  const sp = 'trendEmaDays' in p ? p : DEFAULT_SWING_PULLBACK_PARAMS;
 
   return {
     strategyId: cfg.strategyId,
@@ -58,43 +62,47 @@ export function toForm(cfg: RuntimeConfig) {
     maxOpenPositions: String(cfg.maxOpenPositions),
     cooldownSeconds: String(cfg.cooldownSeconds),
     pollIntervalMs: String(cfg.pollIntervalMs),
-    lookbackMinutes: String('lookbackMinutes' in p ? p.lookbackMinutes : td.lookbackMinutes),
-    dipPct: td.dipPct,
-    reboundConfirmPct: 'reboundConfirmPct' in p ? p.reboundConfirmPct : td.reboundConfirmPct,
-    fastEmaTicks: String(bm.fastEmaTicks),
-    slowEmaTicks: String(bm.slowEmaTicks),
-    breakoutLookbackMinutes: String(bm.breakoutLookbackMinutes),
-    breakoutBufferPct: bm.breakoutBufferPct,
-    flushDropPct: bc.flushDropPct,
-    stabilizeTicks: String(bc.stabilizeTicks),
-    takeProfitPct: p.takeProfitPct,
-    trailDropPct: p.trailDropPct,
-    stopLossPct: p.stopLossPct,
-    maxHoldMinutes: String(p.maxHoldMinutes),
     estimatedTakerFeeBps: p.estimatedTakerFeeBps,
     makerEntryTimeoutSec: String(p.makerEntryTimeoutSec),
     makerExitTimeoutSec: String(p.makerExitTimeoutSec),
+    breakoutDays: String(dtb.breakoutDays),
+    atrPeriod: String('atrPeriod' in p ? p.atrPeriod : dtb.atrPeriod),
+    atrExitMultiple: dtb.atrExitMultiple,
+    hardStopPct: dtb.hardStopPct,
+    mode: dmt.mode,
+    fastPeriod: String(dmt.fastPeriod),
+    slowPeriod: String(dmt.slowPeriod),
+    confirmCloses: String(dmt.confirmCloses),
+    atrStopMultiple: dmt.atrStopMultiple,
+    trendEmaDays: String(sp.trendEmaDays),
+    pullbackAtrMultiple: sp.pullbackAtrMultiple,
+    stopAtrMultiple: sp.stopAtrMultiple,
+    targetAtrMultiple: sp.targetAtrMultiple,
+    maxHoldHours: String(sp.maxHoldHours),
   };
 }
 
 export type Form = ReturnType<typeof toForm>;
 
-/** Execution and exit settings that every strategy has. */
+/** Execution settings that every strategy shares. */
 const COMMON_KEYS = [
   'executionMode',
-  'takeProfitPct',
-  'trailDropPct',
-  'stopLossPct',
-  'maxHoldMinutes',
   'estimatedTakerFeeBps',
   'makerEntryTimeoutSec',
   'makerExitTimeoutSec',
 ] as const satisfies ReadonlyArray<keyof Form>;
 
-const ENTRY_KEYS = {
-  threshold_dip: ['lookbackMinutes', 'dipPct', 'reboundConfirmPct'],
-  bull_momentum: ['fastEmaTicks', 'slowEmaTicks', 'breakoutLookbackMinutes', 'breakoutBufferPct'],
-  bear_capitulation: ['lookbackMinutes', 'flushDropPct', 'stabilizeTicks', 'reboundConfirmPct'],
+const STRATEGY_KEYS = {
+  daily_trend_breakout: ['breakoutDays', 'atrPeriod', 'atrExitMultiple', 'hardStopPct'],
+  daily_ma_trend: ['mode', 'fastPeriod', 'slowPeriod', 'confirmCloses', 'atrStopMultiple'],
+  swing_pullback: [
+    'trendEmaDays',
+    'atrPeriod',
+    'pullbackAtrMultiple',
+    'stopAtrMultiple',
+    'targetAtrMultiple',
+    'maxHoldHours',
+  ],
 } as const satisfies Record<StrategyName, ReadonlyArray<keyof Form>>;
 
 const PORTFOLIO_KEYS = [
@@ -113,18 +121,14 @@ export function hasDraftChanges(draft: Form, saved: Form): boolean {
   const keys: Array<keyof Form> = [
     ...PORTFOLIO_KEYS,
     ...COMMON_KEYS,
-    ...ENTRY_KEYS[draft.strategyId],
+    ...STRATEGY_KEYS[draft.strategyId],
   ];
   return keys.some((key) => !sameValue(draft[key], saved[key]));
 }
 
-/** Keeps user caps. Max hold is kept too, unless the strategy changes or the preset sets it. */
+/** Keeps user portfolio caps intact while loading all strategy preset parameters. */
 export function loadPresetIntoForm(form: Form, preset: StrategyPreset): Form {
-  const maxHoldMinutes =
-    form.strategyId === preset.strategyId
-      ? form.maxHoldMinutes
-      : String(DEFAULT_PARAMS_BY_STRATEGY[preset.strategyId].maxHoldMinutes);
-  return { ...form, maxHoldMinutes, ...presetToForm(preset) };
+  return { ...form, ...presetToForm(preset) };
 }
 
 /** True when the saved config already uses the preset. The watchlist is the user's choice. */
@@ -149,38 +153,38 @@ export function presetToForm(preset: StrategyPreset): Partial<PresetFields> {
     executionMode: p.executionMode,
     maxSpreadPct: preset.maxSpreadPct,
     cooldownSeconds: String(preset.cooldownSeconds),
-    takeProfitPct: p.takeProfitPct,
-    trailDropPct: p.trailDropPct,
-    stopLossPct: p.stopLossPct,
     estimatedTakerFeeBps: p.estimatedTakerFeeBps,
     makerEntryTimeoutSec: String(p.makerEntryTimeoutSec),
     makerExitTimeoutSec: String(p.makerExitTimeoutSec),
   };
 
   switch (preset.strategyId) {
-    case 'threshold_dip':
+    case 'daily_trend_breakout':
       return {
         ...common,
-        lookbackMinutes: String(preset.strategyParams.lookbackMinutes),
-        dipPct: preset.strategyParams.dipPct,
-        reboundConfirmPct: preset.strategyParams.reboundConfirmPct,
+        breakoutDays: String(preset.strategyParams.breakoutDays),
+        atrPeriod: String(preset.strategyParams.atrPeriod),
+        atrExitMultiple: preset.strategyParams.atrExitMultiple,
+        hardStopPct: preset.strategyParams.hardStopPct,
       };
-    case 'bull_momentum':
+    case 'daily_ma_trend':
       return {
         ...common,
-        fastEmaTicks: String(preset.strategyParams.fastEmaTicks),
-        slowEmaTicks: String(preset.strategyParams.slowEmaTicks),
-        breakoutLookbackMinutes: String(preset.strategyParams.breakoutLookbackMinutes),
-        breakoutBufferPct: preset.strategyParams.breakoutBufferPct,
+        mode: preset.strategyParams.mode,
+        fastPeriod: String(preset.strategyParams.fastPeriod),
+        slowPeriod: String(preset.strategyParams.slowPeriod),
+        confirmCloses: String(preset.strategyParams.confirmCloses),
+        atrStopMultiple: preset.strategyParams.atrStopMultiple,
       };
-    case 'bear_capitulation':
+    case 'swing_pullback':
       return {
         ...common,
-        lookbackMinutes: String(preset.strategyParams.lookbackMinutes),
-        flushDropPct: preset.strategyParams.flushDropPct,
-        stabilizeTicks: String(preset.strategyParams.stabilizeTicks),
-        reboundConfirmPct: preset.strategyParams.reboundConfirmPct,
-        maxHoldMinutes: String(preset.strategyParams.maxHoldMinutes),
+        trendEmaDays: String(preset.strategyParams.trendEmaDays),
+        atrPeriod: String(preset.strategyParams.atrPeriod),
+        pullbackAtrMultiple: preset.strategyParams.pullbackAtrMultiple,
+        stopAtrMultiple: preset.strategyParams.stopAtrMultiple,
+        targetAtrMultiple: preset.strategyParams.targetAtrMultiple,
+        maxHoldHours: String(preset.strategyParams.maxHoldHours),
       };
   }
 }
@@ -206,22 +210,21 @@ function matchesPreset(form: PresetFields, preset: StrategyPreset): boolean {
   });
 }
 
-/** Take profit left after the trail and two taker fees. Null while a field is partly typed. */
-export function minNetProfitPct(
-  form: Pick<PresetFields, 'takeProfitPct' | 'trailDropPct' | 'estimatedTakerFeeBps'>,
+/** Reward-to-risk ratio (`targetAtrMultiple / stopAtrMultiple`) for `swing_pullback`. */
+export function rewardToRiskRatio(
+  targetAtrMultiple: string,
+  stopAtrMultiple: string,
 ): Decimal | null {
-  const takeProfit = toDecimal(form.takeProfitPct);
-  const trailDrop = toDecimal(form.trailDropPct);
-  const takerFeePct = toDecimal(form.estimatedTakerFeeBps)?.div(100);
-  if (!takeProfit || !trailDrop || !takerFeePct) {
+  const target = toDecimal(targetAtrMultiple);
+  const stop = toDecimal(stopAtrMultiple);
+  if (!target || !stop || stop.lte(0)) {
     return null;
   }
-  return takeProfit.minus(trailDrop).minus(takerFeePct.mul(2));
+  return target.div(stop);
 }
 
-/** False while either field is empty or partly typed, and when the stop is off. */
-export function hasPoorRiskReward(takeProfitPct: string, stopLossPct: string): boolean {
-  const takeProfit = toDecimal(takeProfitPct);
-  const stopLoss = toDecimal(stopLossPct);
-  return !!takeProfit && !!stopLoss?.gt(0) && takeProfit.lt(stopLoss.mul(MIN_REWARD_TO_RISK));
+/** Flags `swing_pullback` settings whose target is less than 1.5x the stop. */
+export function hasPoorAsymmetry(targetAtrMultiple: string, stopAtrMultiple: string): boolean {
+  const ratio = rewardToRiskRatio(targetAtrMultiple, stopAtrMultiple);
+  return !!ratio && ratio.lt(MIN_SWING_REWARD_TO_RISK);
 }

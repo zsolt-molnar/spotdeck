@@ -15,23 +15,21 @@ export type OrderStatus =
   | 'cancelled'
   | 'rejected';
 export type EngineState = 'stopped' | 'running' | 'paused';
-export type StrategyName = 'threshold_dip' | 'bull_momentum' | 'bear_capitulation';
+export type CandleTimeframe = '4h' | '1d';
+export type StrategyName = 'daily_trend_breakout' | 'daily_ma_trend' | 'swing_pullback';
+export type MaTrendMode = 'ema_cross' | 'price_vs_sma';
 export type SignalUrgency = 'maker_preferred' | 'immediate_market';
 export type SignalReason =
-  | 'dip_rebound_buy'
-  | 'momentum_breakout_buy'
-  | 'capitulation_bounce_buy'
-  | 'trailing_take_profit'
+  | 'donchian_breakout_buy'
+  | 'ma_trend_buy'
+  | 'swing_pullback_buy'
+  | 'atr_trailing_exit'
+  | 'ma_trend_exit'
+  | 'target_take_profit'
   | 'stop_loss'
   | 'time_stop'
   | 'user_close';
-export type StrategyPhase =
-  | 'WATCHING'
-  | 'ARMED_DIP'
-  | 'WORKING_BUY'
-  | 'HOLDING'
-  | 'TRAILING_EXIT'
-  | 'WORKING_SELL';
+export type StrategyPhase = 'WATCHING' | 'ARMED' | 'WORKING_BUY' | 'HOLDING' | 'WORKING_SELL';
 
 /** Canonical pair: slash form in domain (`BTC/USD`), dash on Revolut X paths (`BTC-USD`). */
 export interface SymbolPair {
@@ -159,46 +157,50 @@ export interface PairInfo {
 
 export interface CommonStrategyParams {
   executionMode: ExecutionMode;
-  takeProfitPct: string;
-  trailDropPct: string;
-  stopLossPct: string;
-  maxHoldMinutes: number;
   estimatedTakerFeeBps: string;
   makerEntryTimeoutSec: number;
   makerExitTimeoutSec: number;
 }
 
-export interface ThresholdDipParams extends CommonStrategyParams {
-  lookbackMinutes: number;
-  dipPct: string;
-  reboundConfirmPct: string;
+export interface DailyTrendBreakoutParams extends CommonStrategyParams {
+  breakoutDays: number;
+  atrPeriod: number;
+  atrExitMultiple: string;
+  /** Emergency percentage stop-loss checked on ticks; `0` disables it. */
+  hardStopPct: string;
 }
 
-export interface BullMomentumParams extends CommonStrategyParams {
-  fastEmaTicks: number;
-  slowEmaTicks: number;
-  breakoutLookbackMinutes: number;
-  breakoutBufferPct: string;
+export interface DailyMaTrendParams extends CommonStrategyParams {
+  mode: MaTrendMode;
+  fastPeriod: number;
+  slowPeriod: number;
+  confirmCloses: number;
+  /** Optional ATR stop multiple (14d ATR); `0` disables it. */
+  atrStopMultiple: string;
 }
 
-export interface BearCapitulationParams extends CommonStrategyParams {
-  lookbackMinutes: number;
-  flushDropPct: string;
-  stabilizeTicks: number;
-  reboundConfirmPct: string;
+export interface SwingPullbackParams extends CommonStrategyParams {
+  trendEmaDays: number;
+  atrPeriod: number;
+  pullbackAtrMultiple: string;
+  stopAtrMultiple: string;
+  targetAtrMultiple: string;
+  /** Maximum hold duration in hours; `0` disables the time-stop. */
+  maxHoldHours: number;
 }
 
-export type StrategyParams = ThresholdDipParams | BullMomentumParams | BearCapitulationParams;
+export type StrategyParams = DailyTrendBreakoutParams | DailyMaTrendParams | SwingPullbackParams;
 
 export interface StrategyPairStateSnapshot {
   phase: StrategyPhase;
-  windowPeak?: string;
-  localTrough?: string;
+  donchianHigh?: string;
+  atr?: string;
+  highestClose?: string;
+  fastMa?: string;
+  slowMa?: string;
+  trendEma?: string;
+  /** Persisted high-water mark (e.g., highest close since entry for ATR trailing exit). */
   trailingPeak?: string;
-  fastEma?: string;
-  slowEma?: string;
-  rollingHigh?: string;
-  stabilizeCount?: number;
   entryFillPrice?: string;
   positionBaseSize?: string;
   targetExitPrice?: string;
@@ -219,7 +221,7 @@ export interface RuntimeConfig {
   strategyId: StrategyName;
   /** Pair shown in the chart. It does not affect trading. */
   activePair: string;
-  /** Pairs the strategy evaluates every tick (auto-trade universe). */
+  /** Pairs the strategy evaluates every tick and candle close (auto-trade universe). */
   watchPairs: string[];
   maxOrderQuoteSize: string;
   maxSpreadPct: string;
